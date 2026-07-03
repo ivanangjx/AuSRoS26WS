@@ -44,6 +44,16 @@ class SceneConfig:
     environment_name: str
     environment_path: str | None
     environment_source: str
+    planning_problem_source: str
+    guide_path_file: Path | None
+    guide_path_source: str
+
+
+@dataclass(frozen=True)
+class SavedPathConfig:
+    waypoints: tuple[Point2D, ...]
+    path_file: Path
+    environment: EnvironmentConfig | None
 
 
 @dataclass(frozen=True)
@@ -210,6 +220,53 @@ def default_scene_config(
         environment_name=environment_config.name,
         environment_path=environment_config.metadata_path,
         environment_source="env_file",
+        planning_problem_source="env_file",
+        guide_path_file=None,
+        guide_path_source="none",
+    )
+
+
+def scene_config_from_environment(
+    environment_config: EnvironmentConfig,
+    *,
+    waypoints: tuple[Point2D, ...],
+    path_source: str,
+    loaded_path_file: Path | None,
+    fallback_used: bool,
+    environment_source: str,
+    planning_problem_source: str,
+    guide_path_file: Path | None = None,
+    guide_path_source: str = "none",
+) -> SceneConfig:
+    """Build a scene config from an environment plus optional waypoints."""
+    return SceneConfig(
+        world_size=environment_config.world_size,
+        start_xy=environment_config.start_xy,
+        goal_xy=environment_config.goal_xy,
+        goal_radius=environment_config.goal_radius,
+        obstacle_inflation=environment_config.obstacle_inflation,
+        obstacles=environment_config.obstacles,
+        waypoints=waypoints,
+        path_source=path_source,
+        loaded_path_file=loaded_path_file,
+        fallback_used=fallback_used,
+        environment_name=environment_config.name,
+        environment_path=environment_config.metadata_path,
+        environment_source=environment_source,
+        planning_problem_source=planning_problem_source,
+        guide_path_file=guide_path_file,
+        guide_path_source=guide_path_source,
+    )
+
+
+def load_saved_path(path_file: Path, *, defaults: SceneDefaults) -> SavedPathConfig:
+    """Load a saved RRT path plus any embedded environment metadata."""
+    resolved_path_file = path_file.resolve()
+    payload = json.loads(resolved_path_file.read_text(encoding="utf-8"))
+    return SavedPathConfig(
+        waypoints=_point_list_from_sequence(payload.get("smoothed_path"), name="smoothed_path"),
+        path_file=resolved_path_file,
+        environment=environment_from_path_payload(payload, resolved_path_file, defaults=defaults),
     )
 
 
@@ -253,9 +310,9 @@ def load_scene_config(
         )
 
     try:
-        payload = json.loads(path_file.read_text(encoding="utf-8"))
-        waypoints = _point_list_from_sequence(payload.get("smoothed_path"), name="smoothed_path")
-        path_environment = environment_from_path_payload(payload, path_file, defaults=defaults)
+        saved_path = load_saved_path(path_file, defaults=defaults)
+        waypoints = saved_path.waypoints
+        path_environment = saved_path.environment
         if path_environment is None:
             active_environment = requested_environment
             environment_source = "env_file"
@@ -268,20 +325,14 @@ def load_scene_config(
             active_environment = path_environment
             environment_source = "path_file"
 
-        return SceneConfig(
-            world_size=active_environment.world_size,
-            start_xy=active_environment.start_xy,
-            goal_xy=active_environment.goal_xy,
-            goal_radius=active_environment.goal_radius,
-            obstacle_inflation=active_environment.obstacle_inflation,
-            obstacles=active_environment.obstacles,
+        return scene_config_from_environment(
+            active_environment,
             waypoints=waypoints,
             path_source="file",
-            loaded_path_file=path_file,
+            loaded_path_file=saved_path.path_file,
             fallback_used=False,
-            environment_name=active_environment.name,
-            environment_path=active_environment.metadata_path,
             environment_source=environment_source,
+            planning_problem_source=environment_source,
         )
     except Exception as exc:
         print(f"Warning: failed to load path file '{path_file}': {exc}")
@@ -293,4 +344,3 @@ def load_scene_config(
             fallback_used=True,
             loaded_path_file=path_file,
         )
-

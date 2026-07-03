@@ -15,10 +15,14 @@ import math
 import random
 
 from rrt_planner import RectObstacle, inflate_obstacles
+from utils.geometry import point_to_polyline_distance
 
 
 Point2D = tuple[float, float]
 Command = tuple[float, float, float]
+DEFAULT_MCTS_GOAL_WEIGHT = 6.0
+DEFAULT_MCTS_CLEARANCE_WEIGHT = 10.0
+DEFAULT_MCTS_PATH_WEIGHT = 4.0
 
 DEFAULT_ACTIONS: tuple[Command, ...] = (
     (0.40, 0.0, 0.00),
@@ -48,11 +52,26 @@ class RolloutResult:
     out_of_bounds: bool
     final_distance: float
     min_clearance: float
+    goal_progress_reward: float = 0.0
+    goal_bonus: float = 0.0
+    collision_penalty: float = 0.0
+    out_of_bounds_penalty: float = 0.0
+    obstacle_proximity_penalty: float = 0.0
+    yaw_rate_penalty: float = 0.0
+    command_change_penalty: float = 0.0
+    final_path_distance: float = float("inf")
+    path_target_distance: float = float("inf")
+    path_progress_reward: float = 0.0
+    path_tracking_penalty: float = 0.0
     candidate_rollouts: tuple["RolloutVisualization", ...] = ()
 
     @property
     def first_command(self) -> Command:
         return self.commands[0] if self.commands else (0.0, 0.0, 0.0)
+
+    @property
+    def final_state(self) -> KinematicState | None:
+        return self.trajectory[-1] if self.trajectory else None
 
 
 @dataclass(frozen=True)
@@ -78,6 +97,9 @@ class CommandMCTSPlanner:
         rollout_dt: float = 0.25,
         seed: int = 7,
         actions: tuple[Command, ...] = DEFAULT_ACTIONS,
+        goal_weight: float = DEFAULT_MCTS_GOAL_WEIGHT,
+        clearance_weight: float = DEFAULT_MCTS_CLEARANCE_WEIGHT,
+        path_weight: float = DEFAULT_MCTS_PATH_WEIGHT,
     ) -> None:
         self.world_size = world_size
         self.original_obstacles = list(obstacles)
@@ -88,6 +110,9 @@ class CommandMCTSPlanner:
         self.horizon_steps = horizon_steps
         self.rollout_dt = rollout_dt
         self.actions = actions
+        self.goal_weight = goal_weight
+        self.clearance_weight = clearance_weight
+        self.path_weight = path_weight
         self.seed = seed
         self._rng = random.Random(seed)
 
@@ -147,6 +172,8 @@ class CommandMCTSPlanner:
         goal_xy: Point2D,
         commands: tuple[Command, ...],
         previous_command: Command | None,
+        path_points: tuple[Point2D, ...] | None,
+        path_target_xy: Point2D | None,
     ) -> RolloutResult:
         trajectory: list[KinematicState] = [start_state]
         state = start_state
@@ -157,6 +184,8 @@ class CommandMCTSPlanner:
         obstacle_proximity_penalty = 0.0
         yaw_rate_penalty = 0.0
         command_change_penalty = 0.0
+        final_path_distance = float("inf")
+        path_target_distance = float("inf")
         last_command = previous_command
 
         for command in commands:
@@ -181,8 +210,17 @@ class CommandMCTSPlanner:
                 command_change_penalty += abs(command[0] - last_command[0]) + 0.5 * abs(command[2] - last_command[2])
             last_command = command
 
+        if path_points:
+            final_path_distance = point_to_polyline_distance((state.x, state.y), path_points)
+        if path_target_xy is not None:
+            start_path_target_distance = math.hypot(path_target_xy[0] - start_state.x, path_target_xy[1] - start_state.y)
+            path_target_distance = math.hypot(path_target_xy[0] - state.x, path_target_xy[1] - state.y)
+            path_progress_reward = self.path_weight * (start_path_target_distance - path_target_distance)
+        else:
+            path_progress_reward = 0.0
+        path_tracking_penalty = self.path_weight * final_path_distance if math.isfinite(final_path_distance) else 0.0
         final_distance = math.hypot(goal_xy[0] - state.x, goal_xy[1] - state.y)
-        progress_reward = 6.0 * (start_distance - final_distance)
+        progress_reward = self.goal_weight * (start_distance - final_distance)
         goal_bonus = 100.0 if final_distance <= self.goal_radius else 0.0
         collision_penalty = 500.0 if collided else 0.0
         out_of_bounds_penalty = 250.0 if out_of_bounds else 0.0
@@ -190,12 +228,14 @@ class CommandMCTSPlanner:
         score = (
             progress_reward
             + goal_bonus
-            - 3.0 * final_distance
+            - 0.5 * self.goal_weight * final_distance
             - collision_penalty
             - out_of_bounds_penalty
-            - 10.0 * obstacle_proximity_penalty
+            - self.clearance_weight * obstacle_proximity_penalty
             - 0.35 * yaw_rate_penalty
             - 0.50 * command_change_penalty
+            + path_progress_reward
+            - path_tracking_penalty
         )
         return RolloutResult(
             score=score,
@@ -205,6 +245,17 @@ class CommandMCTSPlanner:
             out_of_bounds=out_of_bounds,
             final_distance=final_distance,
             min_clearance=min_clearance,
+            goal_progress_reward=progress_reward,
+            goal_bonus=goal_bonus,
+            collision_penalty=collision_penalty,
+            out_of_bounds_penalty=out_of_bounds_penalty,
+            obstacle_proximity_penalty=obstacle_proximity_penalty,
+            yaw_rate_penalty=yaw_rate_penalty,
+            command_change_penalty=command_change_penalty,
+            final_path_distance=final_path_distance,
+            path_target_distance=path_target_distance,
+            path_progress_reward=path_progress_reward,
+            path_tracking_penalty=path_tracking_penalty,
         )
 
     def _to_rollout_visualization(self, rollout_result: RolloutResult) -> RolloutVisualization:
@@ -221,6 +272,8 @@ class CommandMCTSPlanner:
         start_pose: tuple[float, float, float],
         goal_xy: Point2D,
         previous_command: Command | None = None,
+        path_points: tuple[Point2D, ...] | None = None,
+        path_target_xy: Point2D | None = None,
     ) -> RolloutResult:
         start_state = KinematicState(x=start_pose[0], y=start_pose[1], yaw=start_pose[2])
         candidate_results: list[RolloutResult] = []
@@ -229,19 +282,21 @@ class CommandMCTSPlanner:
             goal_xy,
             tuple((0.0, 0.0, 0.0) for _ in range(self.horizon_steps)),
             previous_command,
+            path_points,
+            path_target_xy,
         )
         candidate_results.append(best_result)
 
         for action in self.actions:
             warm_start_commands = tuple(action for _ in range(self.horizon_steps))
-            result = self._score_rollout(start_state, goal_xy, warm_start_commands, previous_command)
+            result = self._score_rollout(start_state, goal_xy, warm_start_commands, previous_command, path_points, path_target_xy)
             candidate_results.append(result)
             if result.score > best_result.score:
                 best_result = result
 
         for _ in range(max(0, self.num_rollouts - len(self.actions) - 1)):
             commands = self._sample_rollout_commands(previous_command)
-            result = self._score_rollout(start_state, goal_xy, commands, previous_command)
+            result = self._score_rollout(start_state, goal_xy, commands, previous_command, path_points, path_target_xy)
             candidate_results.append(result)
             if result.score > best_result.score:
                 best_result = result
@@ -254,6 +309,17 @@ class CommandMCTSPlanner:
             out_of_bounds=best_result.out_of_bounds,
             final_distance=best_result.final_distance,
             min_clearance=best_result.min_clearance,
+            goal_progress_reward=best_result.goal_progress_reward,
+            goal_bonus=best_result.goal_bonus,
+            collision_penalty=best_result.collision_penalty,
+            out_of_bounds_penalty=best_result.out_of_bounds_penalty,
+            obstacle_proximity_penalty=best_result.obstacle_proximity_penalty,
+            yaw_rate_penalty=best_result.yaw_rate_penalty,
+            command_change_penalty=best_result.command_change_penalty,
+            final_path_distance=best_result.final_path_distance,
+            path_target_distance=best_result.path_target_distance,
+            path_progress_reward=best_result.path_progress_reward,
+            path_tracking_penalty=best_result.path_tracking_penalty,
             candidate_rollouts=tuple(self._to_rollout_visualization(result) for result in candidate_results),
         )
 

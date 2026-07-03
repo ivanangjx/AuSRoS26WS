@@ -19,26 +19,40 @@ from followers.pure_pursuit import (
     compute_pure_pursuit_command,
 )
 from followers.sparse import SparseFollowerConfig, SparseFollowerResult, compute_sparse_command
-from mcts_command_planner import CommandMCTSPlanner, DEFAULT_ACTIONS, KinematicState, RolloutResult, RolloutVisualization
+from mcts_command_planner import (
+    CommandMCTSPlanner,
+    DEFAULT_ACTIONS,
+    DEFAULT_MCTS_CLEARANCE_WEIGHT,
+    DEFAULT_MCTS_GOAL_WEIGHT,
+    DEFAULT_MCTS_PATH_WEIGHT,
+    KinematicState,
+    RolloutResult,
+    RolloutVisualization,
+)
 from ppo_rollout_planner import (
     PoseSample,
     PpoRolloutEvaluator,
     PpoRolloutPlanner,
+    PpoRolloutResult,
     measure_pose_error,
     restore_spot_policy_state,
     snapshot_spot_policy_state,
 )
 from robot_policy_factory import ACTIVE_ROBOT_CHOICES, MotionLimits, RobotName, create_robot_policy, get_robot_defaults
 from rrt_planner import RectObstacle, RRTPlanner
-from utils.geometry import clamp, initial_progress_index, path_length, resample_path
+from utils.geometry import clamp, closest_path_index, initial_progress_index, lookahead_index, path_length, resample_path
 from utils.path_io import (
     EnvironmentConfig,
     ObstacleSpec,
+    SavedPathConfig,
     SceneConfig,
     SceneDefaults,
+    describe_environment_differences,
     env_arg_was_explicit,
+    load_saved_path,
     load_requested_environment,
     load_scene_config,
+    scene_config_from_environment,
 )
 
 
@@ -72,6 +86,9 @@ MCTS_COMMAND_DURATION = 0.20
 MCTS_GOAL_RADIUS = 0.5
 MCTS_OBSTACLE_INFLATION = 0.6
 MCTS_MAX_RENDERED_ROLLOUTS = 30
+MCTS_GOAL_WEIGHT = DEFAULT_MCTS_GOAL_WEIGHT
+MCTS_CLEARANCE_WEIGHT = DEFAULT_MCTS_CLEARANCE_WEIGHT
+MCTS_PATH_WEIGHT = DEFAULT_MCTS_PATH_WEIGHT
 PPO_MCTS_ROLLOUTS = 8
 PPO_MCTS_HORIZON = 4
 PPO_MCTS_COMMAND_DURATION = 0.25
@@ -148,20 +165,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--path-source",
         choices=("hardcoded", "file"),
         default="file",
-        help="Use the hardcoded workshop path or load `smoothed_path` from a JSON file.",
+        help="Path source for RRT/sparse/pure-pursuit path following; MCTS prefers `--env` unless using legacy path fallback.",
     )
     parser.add_argument(
         "--path-file",
         type=Path,
         default=DEFAULT_PATH_FILE,
-        help="Path JSON written by `rrt_2d_demo.py`.",
+        help="Saved RRT path JSON for path following or the legacy MCTS path-file workflow.",
     )
-    parser.add_argument("--env", type=Path, default=DEFAULT_ENV_FILE, help="Environment JSON used for scene setup and fallback metadata.")
+    parser.add_argument(
+        "--env",
+        type=Path,
+        default=DEFAULT_ENV_FILE,
+        help="Environment JSON describing world, start, goal, and obstacles. MCTS plans directly from this problem definition.",
+    )
     parser.add_argument(
         "--follower",
         choices=("sparse", "pure_pursuit"),
         default="sparse",
-        help="Choose the simple sparse waypoint baseline or the improved pure-pursuit follower.",
+        help="Choose the simple sparse waypoint baseline or the improved pure-pursuit follower for path-following modes.",
     )
     parser.add_argument(
         "--lookahead-distance",
@@ -218,6 +240,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Obstacle inflation used by the command-space planner.",
     )
     parser.add_argument(
+        "--mcts-goal-weight",
+        type=nonnegative_float,
+        default=MCTS_GOAL_WEIGHT,
+        help="Weight on progress toward the final goal in MCTS scoring.",
+    )
+    parser.add_argument(
+        "--mcts-clearance-weight",
+        type=nonnegative_float,
+        default=MCTS_CLEARANCE_WEIGHT,
+        help="Weight on obstacle proximity penalties in MCTS scoring.",
+    )
+    parser.add_argument(
+        "--mcts-path-weight",
+        type=nonnegative_float,
+        default=MCTS_PATH_WEIGHT,
+        help="Weight on optional RRT-path guidance in MCTS scoring; 0 disables it.",
+    )
+    parser.add_argument(
+        "--mcts-guide-path",
+        type=Path,
+        default=None,
+        help="Optional saved RRT path used only as a soft guide for MCTS; the planning problem still comes from `--env`.",
+    )
+    parser.add_argument(
+        "--mcts-debug-every",
+        type=int,
+        default=DEBUG_EVERY_N_STEPS,
+        help="Print an MCTS status summary every N control steps; 0 disables periodic summaries.",
+    )
+    parser.add_argument(
         "--mcts-render-rollouts",
         action="store_true",
         help="Render lightweight kinematic MCTS rollout candidates in the viewport for teaching/debugging.",
@@ -259,6 +311,11 @@ def nonnegative_float(value: str) -> float:
     return parsed_value
 
 
+def cli_arg_was_explicit(argv: list[str], flag: str) -> bool:
+    """Detect whether a specific CLI flag was explicitly provided."""
+    return any(argument == flag or argument.startswith(f"{flag}=") for argument in argv)
+
+
 def build_scene_defaults() -> SceneDefaults:
     """Collect the hardcoded fallback scene values in one place."""
     return SceneDefaults(
@@ -272,11 +329,129 @@ def build_scene_defaults() -> SceneDefaults:
     )
 
 
+def _warn_if_mcts_guide_path_conflicts(
+    requested_environment: EnvironmentConfig,
+    guide_path: SavedPathConfig,
+    *,
+    requested_env_explicit: bool,
+) -> None:
+    if not requested_env_explicit or guide_path.environment is None:
+        return
+    differences = describe_environment_differences(guide_path.environment, requested_environment)
+    if not differences:
+        return
+    print(
+        "Warning: requested environment differs from the environment metadata stored in the MCTS guide path. "
+        "Using the requested environment for the planning problem and the guide path only for soft MCTS guidance."
+    )
+    print(f"  requested_env={requested_environment.metadata_path}")
+    print(f"  guide_path={guide_path.path_file}")
+    for difference in differences:
+        print(f"  {difference}")
+
+
+def _load_mcts_scene_config(
+    *,
+    args: argparse.Namespace,
+    requested_environment: EnvironmentConfig,
+    scene_defaults: SceneDefaults,
+) -> SceneConfig:
+    if args.mcts_legacy_path_fallback:
+        try:
+            saved_path = load_saved_path(args.path_file, defaults=scene_defaults)
+        except Exception as exc:
+            print(f"Warning: failed to load legacy MCTS path file '{args.path_file}': {exc}")
+            print("Warning: falling back to the requested/default environment without MCTS path guidance.")
+            return scene_config_from_environment(
+                requested_environment,
+                waypoints=tuple(),
+                path_source="none",
+                loaded_path_file=None,
+                fallback_used=True,
+                environment_source="env_file",
+                planning_problem_source="env_file",
+                guide_path_file=None,
+                guide_path_source="none",
+            )
+        active_environment = saved_path.environment if saved_path.environment is not None else requested_environment
+        environment_source = "path_file" if saved_path.environment is not None else "env_file"
+        planning_problem_source = "legacy_path_file" if saved_path.environment is not None else "env_file"
+        if saved_path.environment is None:
+            print(
+                "Warning: legacy MCTS path file does not contain usable environment metadata; "
+                "using the requested/default environment and the path only for soft guidance."
+            )
+        print(
+            "mcts: loaded problem from legacy path file; prefer --env envs/<name>.json and optional "
+            "--mcts-guide-path paths/<path>.json."
+        )
+        return scene_config_from_environment(
+            active_environment,
+            waypoints=saved_path.waypoints,
+            path_source="legacy_file",
+            loaded_path_file=saved_path.path_file,
+            fallback_used=False,
+            environment_source=environment_source,
+            planning_problem_source=planning_problem_source,
+            guide_path_file=saved_path.path_file,
+            guide_path_source="legacy_path_file",
+        )
+
+    if args.mcts_guide_path is not None:
+        try:
+            saved_path = load_saved_path(args.mcts_guide_path, defaults=scene_defaults)
+        except Exception as exc:
+            print(f"Warning: failed to load MCTS guide path '{args.mcts_guide_path}': {exc}")
+            print("Warning: continuing with the requested environment and no MCTS path guidance.")
+            return scene_config_from_environment(
+                requested_environment,
+                waypoints=tuple(),
+                path_source="none",
+                loaded_path_file=None,
+                fallback_used=True,
+                environment_source="env_file",
+                planning_problem_source="env_file",
+                guide_path_file=None,
+                guide_path_source="none",
+            )
+        _warn_if_mcts_guide_path_conflicts(
+            requested_environment,
+            saved_path,
+            requested_env_explicit=args.env_explicit,
+        )
+        return scene_config_from_environment(
+            requested_environment,
+            waypoints=saved_path.waypoints,
+            path_source="mcts_guide_path",
+            loaded_path_file=None,
+            fallback_used=False,
+            environment_source="env_file",
+            planning_problem_source="env_file",
+            guide_path_file=saved_path.path_file,
+            guide_path_source="mcts_guide_path",
+        )
+
+    return scene_config_from_environment(
+        requested_environment,
+        waypoints=tuple(),
+        path_source="none",
+        loaded_path_file=None,
+        fallback_used=False,
+        environment_source="env_file",
+        planning_problem_source="env_file",
+        guide_path_file=None,
+        guide_path_source="none",
+    )
+
+
 def configure_demo(args: argparse.Namespace, argv: list[str]) -> None:
     """Resolve CLI choices into the global config used by the Isaac callback loop."""
     global ARGS, SELECTED_ROBOT, ROBOT_DEFAULTS, ROBOT_LIMITS, REQUESTED_ENVIRONMENT, SCENE_CONFIG
 
     args.env_explicit = env_arg_was_explicit(argv)
+    args.path_source_explicit = cli_arg_was_explicit(argv, "--path-source")
+    args.path_file_explicit = cli_arg_was_explicit(argv, "--path-file")
+    args.follower_explicit = cli_arg_was_explicit(argv, "--follower")
     if args.spot:
         args.robot = "spot"
     elif args.h1:
@@ -286,6 +461,8 @@ def configure_demo(args: argparse.Namespace, argv: list[str]) -> None:
         raise SystemExit("--warmup-steps must be greater than or equal to 0.")
     if args.max_steps < 0:
         raise SystemExit("--max-steps must be greater than or equal to 0.")
+    if args.mcts_debug_every < 0:
+        raise SystemExit("--mcts-debug-every must be greater than or equal to 0.")
     if args.robot != "spot" and args.mcts_rollout_model == "ppo":
         raise SystemExit("PPO rollout planning is currently supported only for --robot spot.")
 
@@ -298,13 +475,40 @@ def configure_demo(args: argparse.Namespace, argv: list[str]) -> None:
         max_yaw_rate=args.max_yaw_rate if args.max_yaw_rate is not None else robot_defaults.default_motion_limits.max_yaw_rate,
     )
     requested_environment = load_requested_environment(args.env, defaults=scene_defaults)
-    scene_config = load_scene_config(
-        path_source=args.path_source,
-        path_file=args.path_file,
-        requested_environment=requested_environment,
-        requested_env_explicit=args.env_explicit,
-        defaults=scene_defaults,
+    args.mcts_legacy_path_fallback = bool(
+        args.planner == "mcts"
+        and args.mcts_guide_path is None
+        and not args.env_explicit
+        and args.path_file_explicit
     )
+    if args.planner == "mcts":
+        scene_config = _load_mcts_scene_config(
+            args=args,
+            requested_environment=requested_environment,
+            scene_defaults=scene_defaults,
+        )
+        if args.follower_explicit:
+            print(
+                f"mcts: --follower {args.follower} is ignored for command generation; "
+                "MCTS plans velocity commands online."
+            )
+        if (
+            args.env_explicit
+            and args.mcts_guide_path is None
+            and (args.path_source_explicit or args.path_file_explicit)
+        ):
+            print(
+                "mcts: ignoring --path-source/--path-file for command generation; "
+                "use --mcts-guide-path for optional soft path guidance."
+            )
+    else:
+        scene_config = load_scene_config(
+            path_source=args.path_source,
+            path_file=args.path_file,
+            requested_environment=requested_environment,
+            requested_env_explicit=args.env_explicit,
+            defaults=scene_defaults,
+        )
 
     ARGS = args
     SELECTED_ROBOT = selected_robot
@@ -316,8 +520,11 @@ def configure_demo(args: argparse.Namespace, argv: list[str]) -> None:
 
 def print_run_configuration(args: argparse.Namespace, scene_config: SceneConfig) -> None:
     """Print the same startup summary the original demo used for workshop debugging."""
+    print(f"planning_problem_source: {scene_config.planning_problem_source}")
     print(f"path_source: {scene_config.path_source}")
     print(f"loaded_path_file: {scene_config.loaded_path_file}")
+    print(f"guide_path_source: {scene_config.guide_path_source}")
+    print(f"guide_path_file: {scene_config.guide_path_file}")
     print(f"fallback_used: {scene_config.fallback_used}")
     print(f"environment_name: {scene_config.environment_name}")
     print(f"environment_path: {scene_config.environment_path}")
@@ -337,11 +544,14 @@ def print_run_configuration(args: argparse.Namespace, scene_config: SceneConfig)
     print(f"mcts_rollout_model: {args.mcts_rollout_model}")
     print(
         f"mcts_defaults: rollouts={MCTS_NUM_ROLLOUTS} horizon={MCTS_HORIZON_STEPS} "
-        f"dt={MCTS_ROLLOUT_DT} command_duration={MCTS_COMMAND_DURATION}"
+        f"dt={MCTS_ROLLOUT_DT} command_duration={MCTS_COMMAND_DURATION} "
+        f"goal_weight={MCTS_GOAL_WEIGHT} clearance_weight={MCTS_CLEARANCE_WEIGHT} path_weight={MCTS_PATH_WEIGHT}"
     )
     print(
         f"mcts_active: rollouts={args.mcts_rollouts} horizon={args.mcts_horizon} "
-        f"dt={args.mcts_dt} command_duration={args.mcts_command_duration}"
+        f"dt={args.mcts_dt} command_duration={args.mcts_command_duration} "
+        f"goal_weight={args.mcts_goal_weight} clearance_weight={args.mcts_clearance_weight} "
+        f"path_weight={args.mcts_path_weight} debug_every={args.mcts_debug_every}"
     )
     if args.mcts_render_rollouts:
         print(f"Kinematic MCTS rollout rendering: enabled, max_rendered_rollouts={args.mcts_max_rendered_rollouts}")
@@ -351,6 +561,11 @@ def print_run_configuration(args: argparse.Namespace, scene_config: SceneConfig)
     print(f"follower: {args.follower}")
     print(f"replanning_enabled: {args.enable_replanning}")
     print(f"dynamic_obstacles: {args.dynamic_obstacles}")
+    if args.planner == "mcts":
+        print(
+            "mcts_command_source: online planner "
+            f"(path_guidance={'enabled' if scene_config.guide_path_file is not None else 'disabled'})"
+        )
     if args.mcts_render_rollouts and args.mcts_rollout_model != "kinematic":
         print("Warning: --mcts-render-rollouts only applies to --mcts-rollout-model kinematic.")
 
@@ -826,18 +1041,10 @@ class RobotPolicyController:
         self.path_visuals_stale = False
         self.active_waypoints = tuple(scene_config.waypoints)
         self.planning_start_pose: PoseSample | None = None
-        self.mcts_planner = self._build_mcts_command_planner() if self.planner_mode == "mcts" else None
+        self.mcts_planner = None
         self.mcts_rollout_model = ARGS.mcts_rollout_model
-        self.ppo_rollout_planner = (
-            self._build_ppo_rollout_planner()
-            if self.planner_mode == "mcts" and self.mcts_rollout_model == "ppo" and self.robot_name == "spot"
-            else None
-        )
-        self.ppo_rollout_evaluator = (
-            self._build_ppo_rollout_evaluator()
-            if self.planner_mode == "mcts" and self.mcts_rollout_model == "ppo" and self.robot_name == "spot"
-            else None
-        )
+        self.ppo_rollout_planner = None
+        self.ppo_rollout_evaluator = None
         self.mcts_command_elapsed_s = 0.0
         self.mcts_held_command = (0.0, 0.0, 0.0)
         self.mcts_last_score = 0.0
@@ -845,6 +1052,12 @@ class RobotPolicyController:
         self.mcts_last_plan_ms = 0.0
         self.mcts_plan_count = 0
         self.mcts_last_predicted_final_pose: PoseSample | None = None
+        self.mcts_last_predicted_goal_distance = float("inf")
+        self.mcts_last_min_clearance = float("inf")
+        self.mcts_last_obstacle_penalty = 0.0
+        self.mcts_last_path_distance = float("inf")
+        self.mcts_last_path_target_distance = float("inf")
+        self.mcts_last_path_progress_reward = 0.0
         self.last_ppo_restore_error = None
         self.in_hypothetical_rollout = False
         self.rollout_command = (0.0, 0.0, 0.0)
@@ -860,6 +1073,11 @@ class RobotPolicyController:
         self.max_vy = ROBOT_LIMITS.max_vy
         self.max_yaw_rate = ROBOT_LIMITS.max_yaw_rate
         self.supports_lateral_velocity = ROBOT_DEFAULTS.supports_lateral_velocity
+        if self.planner_mode == "mcts":
+            self.mcts_planner = self._build_mcts_command_planner()
+            if self.mcts_rollout_model == "ppo" and self.robot_name == "spot":
+                self.ppo_rollout_planner = self._build_ppo_rollout_planner()
+                self.ppo_rollout_evaluator = self._build_ppo_rollout_evaluator()
         self.sparse_follower_config = SparseFollowerConfig(
             waypoint_tolerance_m=WAYPOINT_TOLERANCE_M,
             goal_slowdown_radius_m=GOAL_SLOWDOWN_RADIUS_M,
@@ -982,7 +1200,9 @@ class RobotPolicyController:
         robot_x, robot_y, robot_z, robot_yaw = self._get_base_pose()
         current_xy = (robot_x, robot_y)
         self.planning_start_pose = PoseSample(x=robot_x, y=robot_y, z=robot_z, yaw=robot_yaw)
-        if self.active_waypoints and math.dist(current_xy, self.active_waypoints[0]) < 0.05:
+        if not self.active_waypoints:
+            updated_waypoints = tuple()
+        elif math.dist(current_xy, self.active_waypoints[0]) < 0.05:
             updated_waypoints = (current_xy,) + self.active_waypoints[1:]
         else:
             updated_waypoints = (current_xy,) + tuple(
@@ -1049,7 +1269,8 @@ class RobotPolicyController:
         )
 
     def _build_mcts_command_planner(self) -> CommandMCTSPlanner:
-        return CommandMCTSPlanner(
+        actions = self._planner_actions()
+        planner = CommandMCTSPlanner(
             world_size=self.scene_config.world_size,
             obstacles=[RectObstacle(center=obstacle.center, size=obstacle.size) for obstacle in self.scene_config.obstacles],
             obstacle_inflation=ARGS.mcts_obstacle_inflation,
@@ -1058,8 +1279,17 @@ class RobotPolicyController:
             horizon_steps=ARGS.mcts_horizon,
             rollout_dt=ARGS.mcts_dt,
             seed=ARGS.mcts_seed,
-            actions=self._planner_actions(),
+            actions=actions,
+            goal_weight=ARGS.mcts_goal_weight,
+            clearance_weight=ARGS.mcts_clearance_weight,
+            path_weight=ARGS.mcts_path_weight,
         )
+        print(
+            f"mcts_planner: actions={len(actions)} horizon={planner.horizon_steps} "
+            f"rollouts={planner.num_rollouts} goal_weight={planner.goal_weight:.2f} "
+            f"clearance_weight={planner.clearance_weight:.2f} path_weight={planner.path_weight:.2f}"
+        )
+        return planner
 
     def _build_ppo_rollout_planner(self) -> PpoRolloutPlanner:
         return PpoRolloutPlanner(
@@ -1074,6 +1304,9 @@ class RobotPolicyController:
             world_size=self.scene_config.world_size,
             obstacle_inflation=ARGS.mcts_obstacle_inflation,
             goal_radius=self.scene_config.goal_radius,
+            goal_weight=ARGS.mcts_goal_weight,
+            clearance_weight=ARGS.mcts_clearance_weight,
+            path_weight=ARGS.mcts_path_weight,
         )
 
     def _get_dynamic_mcts_obstacles(self) -> list[RectObstacle]:
@@ -1086,6 +1319,89 @@ class RobotPolicyController:
             if current_obstacles:
                 return current_obstacles
         return [RectObstacle(center=obstacle.center, size=obstacle.size) for obstacle in self.scene_config.obstacles]
+
+    def _current_mcts_path_guidance(
+        self, robot_xy: tuple[float, float]
+    ) -> tuple[tuple[tuple[float, float], ...], tuple[float, float] | None]:
+        if not self.dense_waypoints:
+            return tuple(), None
+        self.current_path_index = closest_path_index(robot_xy, self.dense_waypoints, start_index=self.current_path_index)
+        remaining_path = self.dense_waypoints[self.current_path_index :]
+        if not remaining_path:
+            return tuple(), None
+        if self.mcts_rollout_model == "ppo":
+            guidance_distance = max(self.lookahead_distance, self.max_vx * ARGS.ppo_command_duration * ARGS.ppo_horizon)
+        else:
+            guidance_distance = max(self.lookahead_distance, self.max_vx * ARGS.mcts_dt * ARGS.mcts_horizon)
+        target_index = lookahead_index(
+            self.dense_waypoints,
+            start_index=self.current_path_index,
+            lookahead_distance_m=guidance_distance,
+        )
+        return remaining_path, self.dense_waypoints[target_index]
+
+    def _record_mcts_rollout_summary(self, rollout_result: RolloutResult | PpoRolloutResult, *, robot_z: float) -> None:
+        predicted_pose = rollout_result.final_pose if isinstance(rollout_result, PpoRolloutResult) else None
+        if predicted_pose is None and isinstance(rollout_result, RolloutResult):
+            final_state = rollout_result.final_state
+            if final_state is not None:
+                predicted_pose = PoseSample(x=final_state.x, y=final_state.y, z=robot_z, yaw=final_state.yaw)
+        self.mcts_last_predicted_final_pose = predicted_pose
+        self.mcts_last_predicted_goal_distance = rollout_result.final_distance
+        self.mcts_last_min_clearance = rollout_result.min_clearance
+        self.mcts_last_obstacle_penalty = rollout_result.obstacle_proximity_penalty
+        self.mcts_last_path_distance = rollout_result.final_path_distance
+        self.mcts_last_path_target_distance = rollout_result.path_target_distance
+        self.mcts_last_path_progress_reward = rollout_result.path_progress_reward
+
+    def _should_log_mcts_status(self, *, planned_now: bool) -> bool:
+        if planned_now or self.phase == Phase.GOAL_REACHED:
+            return True
+        return ARGS.mcts_debug_every > 0 and self.physics_step_count % ARGS.mcts_debug_every == 0
+
+    def _log_mcts_status(
+        self,
+        *,
+        robot_x: float,
+        robot_y: float,
+        robot_z: float,
+        robot_yaw: float,
+        goal_distance: float,
+        planned_now: bool,
+    ) -> None:
+        predicted_pose = self.mcts_last_predicted_final_pose
+        predicted_pose_text = (
+            f"predicted_final=({predicted_pose.x:.2f}, {predicted_pose.y:.2f}, {predicted_pose.z:.2f}, yaw={predicted_pose.yaw:.2f}) "
+            if predicted_pose is not None
+            else "predicted_final=(-) "
+        )
+        restore_text = ""
+        if self.last_ppo_restore_error is not None:
+            restore_text = (
+                f"restore_error=({self.last_ppo_restore_error.dx:.4f}, {self.last_ppo_restore_error.dy:.4f}, "
+                f"{self.last_ppo_restore_error.dz:.4f}, {self.last_ppo_restore_error.dyaw:.4f}) "
+            )
+        rollout_count = ARGS.ppo_rollouts if self.mcts_rollout_model == "ppo" else ARGS.mcts_rollouts
+        horizon = ARGS.ppo_horizon if self.mcts_rollout_model == "ppo" else ARGS.mcts_horizon
+        print(
+            f"mode={self.mode} robot={self.robot_name} planner={self.planner_mode} "
+            f"rollout_model={self.mcts_rollout_model} phase={self.phase.value} "
+            f"event={'plan' if planned_now else 'tick'} "
+            f"pose=({robot_x:.2f}, {robot_y:.2f}, {robot_z:.2f}, yaw={robot_yaw:.2f}) "
+            f"goal_dist={goal_distance:.2f} "
+            f"cmd=({self.mcts_held_command[0]:.2f}, {self.mcts_held_command[1]:.2f}, {self.mcts_held_command[2]:.2f}) "
+            f"score={self.mcts_last_score:.2f} "
+            f"predicted_goal_dist={self.mcts_last_predicted_goal_distance:.2f} "
+            f"min_clearance={self.mcts_last_min_clearance:.2f} "
+            f"obstacle_pen={self.mcts_last_obstacle_penalty:.2f} "
+            f"path_dist={self.mcts_last_path_distance:.2f} "
+            f"path_target_dist={self.mcts_last_path_target_distance:.2f} "
+            f"path_progress={self.mcts_last_path_progress_reward:.2f} "
+            f"collided={self.mcts_last_collided} "
+            f"rollouts={rollout_count} horizon={horizon} "
+            f"plan_ms={self.mcts_last_plan_ms:.1f} "
+            f"{predicted_pose_text}{restore_text}"
+        )
 
     def _sample_rollouts_for_render(
         self, candidate_rollouts: tuple[RolloutVisualization, ...]
@@ -1181,15 +1497,19 @@ class RobotPolicyController:
                     if self.mcts_plan_count % 5 == 0:
                         obstacle_centers = [tuple(round(value, 2) for value in obstacle.center) for obstacle in current_obstacles]
                         print(f"dynamic_obstacles_update: centers={obstacle_centers}")
+            path_points, path_target_xy = self._current_mcts_path_guidance((robot_x, robot_y))
             planning_started = time.perf_counter()
             best_rollout = self.mcts_planner.plan(
                 start_pose=(robot_x, robot_y, robot_yaw),
                 goal_xy=self.scene_config.goal_xy,
                 previous_command=self.mcts_held_command,
+                path_points=path_points,
+                path_target_xy=path_target_xy,
             )
             self.mcts_last_plan_ms = (time.perf_counter() - planning_started) * 1000.0
             self.mcts_last_score = best_rollout.score
             self.mcts_last_collided = best_rollout.collided or best_rollout.out_of_bounds
+            self._record_mcts_rollout_summary(best_rollout, robot_z=robot_z)
             self._refresh_mcts_rollout_visuals(best_rollout)
             self.mcts_held_command = (0.0, 0.0, 0.0) if self.mcts_last_collided else best_rollout.first_command
             self.mcts_command_elapsed_s = 0.0
@@ -1271,6 +1591,7 @@ class RobotPolicyController:
         snapshot = snapshot_spot_policy_state(self.policy)
         reference_pose = self._get_pose_sample()
         current_obstacles = self._get_current_mcts_obstacles()
+        path_points, path_target_xy = self._current_mcts_path_guidance((reference_pose.x, reference_pose.y))
         if ARGS.dynamic_obstacles and self.mcts_plan_count % 5 == 0:
             obstacle_centers = [tuple(round(value, 2) for value in obstacle.center) for obstacle in current_obstacles]
             print(f"dynamic_obstacles_update: centers={obstacle_centers}")
@@ -1285,6 +1606,8 @@ class RobotPolicyController:
                 goal_xy=self.scene_config.goal_xy,
                 obstacles=current_obstacles,
                 previous_command=self.mcts_held_command,
+                path_points=path_points,
+                path_target_xy=path_target_xy,
                 restore_fn=lambda saved_snapshot: restore_spot_policy_state(self.policy, saved_snapshot),
                 step_command_fn=self._step_hypothetical_command,
                 get_pose_fn=self._get_pose_sample,
@@ -1309,34 +1632,26 @@ class RobotPolicyController:
             self.mcts_held_command = (0.0, 0.0, 0.0)
             self.mcts_last_score = -1e9
             self.mcts_last_collided = True
-            self.mcts_last_predicted_final_pose = None
         elif best_result.collided or best_result.out_of_bounds:
             print("Warning: best PPO rollout was unsafe; falling back to zero command.")
             self.mcts_held_command = (0.0, 0.0, 0.0)
             self.mcts_last_score = best_result.score
             self.mcts_last_collided = True
-            self.mcts_last_predicted_final_pose = best_result.final_pose
         else:
             self.mcts_held_command = best_result.first_command
             self.mcts_last_score = best_result.score
             self.mcts_last_collided = False
-            self.mcts_last_predicted_final_pose = best_result.final_pose
 
+        self._record_mcts_rollout_summary(best_result, robot_z=reference_pose.z)
         self.mcts_command_elapsed_s = 0.0
         self.mcts_plan_count += 1
-        predicted_pose = self.mcts_last_predicted_final_pose
-        predicted_pose_text = (
-            f"predicted_final=({predicted_pose.x:.2f}, {predicted_pose.y:.2f}, {predicted_pose.z:.2f}, yaw={predicted_pose.yaw:.2f})"
-            if predicted_pose is not None
-            else "predicted_final=(-)"
-        )
-        print(
-            f"mode={self.mode} robot={self.robot_name} planner={self.planner_mode} rollout_model={self.mcts_rollout_model} "
-            f"ppo_rollouts={ARGS.ppo_rollouts} horizon={ARGS.ppo_horizon} "
-            f"selected_cmd=({self.mcts_held_command[0]:.2f}, {self.mcts_held_command[1]:.2f}, {self.mcts_held_command[2]:.2f}) "
-            f"best_score={self.mcts_last_score:.2f} collided={self.mcts_last_collided} "
-            f"plan_ms={self.mcts_last_plan_ms:.1f} {predicted_pose_text} "
-            f"restore_error=({restore_error.dx:.4f}, {restore_error.dy:.4f}, {restore_error.dz:.4f}, {restore_error.dyaw:.4f})"
+        self._log_mcts_status(
+            robot_x=reference_pose.x,
+            robot_y=reference_pose.y,
+            robot_z=reference_pose.z,
+            robot_yaw=reference_pose.yaw,
+            goal_distance=goal_distance,
+            planned_now=True,
         )
 
     def on_physics_step(self, dt: float) -> None:
@@ -1380,6 +1695,12 @@ class RobotPolicyController:
                 self.mcts_last_plan_ms = 0.0
                 self.mcts_plan_count = 0
                 self.mcts_last_predicted_final_pose = None
+                self.mcts_last_predicted_goal_distance = float("inf")
+                self.mcts_last_min_clearance = float("inf")
+                self.mcts_last_obstacle_penalty = 0.0
+                self.mcts_last_path_distance = float("inf")
+                self.mcts_last_path_target_distance = float("inf")
+                self.mcts_last_path_progress_reward = 0.0
                 self.last_ppo_restore_error = None
                 self.in_hypothetical_rollout = False
                 self.rollout_command = (0.0, 0.0, 0.0)
@@ -1448,31 +1769,14 @@ class RobotPolicyController:
                         self._set_command(vx, vy, yaw_rate)
                         self.policy.forward(dt, self.command)
                         self.physics_step_count += 1
-                        if self.physics_step_count % DEBUG_EVERY_N_STEPS == 0 or self.phase == Phase.GOAL_REACHED:
-                            predicted_pose = self.mcts_last_predicted_final_pose
-                            predicted_pose_text = (
-                                f"predicted_final=({predicted_pose.x:.2f}, {predicted_pose.y:.2f}, {predicted_pose.z:.2f}, yaw={predicted_pose.yaw:.2f}) "
-                                if predicted_pose is not None
-                                else "predicted_final=(-) "
-                            )
-                            restore_text = ""
-                            if self.last_ppo_restore_error is not None:
-                                restore_text = (
-                                    f"restore_error=({self.last_ppo_restore_error.dx:.4f}, {self.last_ppo_restore_error.dy:.4f}, "
-                                    f"{self.last_ppo_restore_error.dz:.4f}, {self.last_ppo_restore_error.dyaw:.4f}) "
-                                )
-                            print(
-                                f"mode={self.mode} robot={self.robot_name} planner={self.planner_mode} "
-                                f"rollout_model={self.mcts_rollout_model} phase={self.phase.value} "
-                                f"pose=({robot_x:.2f}, {robot_y:.2f}, {robot_z:.2f}, yaw={robot_yaw:.2f}) "
-                                f"goal_dist={goal_distance:.2f} "
-                                f"cmd=({vx:.2f}, {vy:.2f}, {yaw_rate:.2f}) "
-                                f"score={self.mcts_last_score:.2f} "
-                                f"collided={self.mcts_last_collided} "
-                                f"rollouts={ARGS.ppo_rollouts} "
-                                f"horizon={ARGS.ppo_horizon} "
-                                f"plan_ms={self.mcts_last_plan_ms:.1f} "
-                                f"{predicted_pose_text}{restore_text}"
+                        if self._should_log_mcts_status(planned_now=False):
+                            self._log_mcts_status(
+                                robot_x=robot_x,
+                                robot_y=robot_y,
+                                robot_z=robot_z,
+                                robot_yaw=robot_yaw,
+                                goal_distance=goal_distance,
+                                planned_now=False,
                             )
                         return
                     (
@@ -1491,17 +1795,14 @@ class RobotPolicyController:
                     self._set_command(vx, vy, yaw_rate)
                     self.policy.forward(dt, self.command)
                     self.physics_step_count += 1
-                    if planned_now or self.physics_step_count % DEBUG_EVERY_N_STEPS == 0 or self.phase == Phase.GOAL_REACHED:
-                        print(
-                            f"mode={self.mode} robot={self.robot_name} planner={self.planner_mode} "
-                            f"rollout_model={self.mcts_rollout_model} phase={self.phase.value} "
-                            f"pose=({robot_x:.2f}, {robot_y:.2f}, {robot_z:.2f}, yaw={robot_yaw:.2f}) "
-                            f"goal_dist={goal_distance:.2f} "
-                            f"cmd=({vx:.2f}, {vy:.2f}, {yaw_rate:.2f}) "
-                            f"score={rollout_score:.2f} "
-                            f"collided={rollout_collided} "
-                            f"rollouts={ARGS.mcts_rollouts} "
-                            f"plan_ms={self.mcts_last_plan_ms:.1f}"
+                    if self._should_log_mcts_status(planned_now=planned_now):
+                        self._log_mcts_status(
+                            robot_x=robot_x,
+                            robot_y=robot_y,
+                            robot_z=robot_z,
+                            robot_yaw=robot_yaw,
+                            goal_distance=goal_distance,
+                            planned_now=planned_now,
                         )
                     return
                 if self.follower == "pure_pursuit":

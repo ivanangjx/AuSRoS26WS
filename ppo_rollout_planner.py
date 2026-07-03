@@ -18,8 +18,14 @@ from typing import Callable
 
 import numpy as np
 
-from mcts_command_planner import DEFAULT_ACTIONS
+from mcts_command_planner import (
+    DEFAULT_ACTIONS,
+    DEFAULT_MCTS_CLEARANCE_WEIGHT,
+    DEFAULT_MCTS_GOAL_WEIGHT,
+    DEFAULT_MCTS_PATH_WEIGHT,
+)
 from rrt_planner import RectObstacle, inflate_obstacles
+from utils.geometry import point_to_polyline_distance
 
 
 Point2D = tuple[float, float]
@@ -71,6 +77,17 @@ class PpoRolloutResult:
     min_clearance: float
     restore_error: PoseError
     planning_failed: bool
+    goal_progress_reward: float = 0.0
+    goal_bonus: float = 0.0
+    collision_penalty: float = 0.0
+    out_of_bounds_penalty: float = 0.0
+    obstacle_proximity_penalty: float = 0.0
+    yaw_rate_penalty: float = 0.0
+    command_change_penalty: float = 0.0
+    final_path_distance: float = float("inf")
+    path_target_distance: float = float("inf")
+    path_progress_reward: float = 0.0
+    path_tracking_penalty: float = 0.0
 
     @property
     def first_command(self) -> Command:
@@ -148,10 +165,22 @@ def restore_spot_policy_state(spot_policy: object, snapshot: PolicyStateSnapshot
 class PpoRolloutEvaluator:
     """Scores hypothetical command sequences executed by the real Spot PPO policy."""
 
-    def __init__(self, *, world_size: Point2D, obstacle_inflation: float = 0.6, goal_radius: float = 0.5) -> None:
+    def __init__(
+        self,
+        *,
+        world_size: Point2D,
+        obstacle_inflation: float = 0.6,
+        goal_radius: float = 0.5,
+        goal_weight: float = DEFAULT_MCTS_GOAL_WEIGHT,
+        clearance_weight: float = DEFAULT_MCTS_CLEARANCE_WEIGHT,
+        path_weight: float = DEFAULT_MCTS_PATH_WEIGHT,
+    ) -> None:
         self.world_size = world_size
         self.obstacle_inflation = obstacle_inflation
         self.goal_radius = goal_radius
+        self.goal_weight = goal_weight
+        self.clearance_weight = clearance_weight
+        self.path_weight = path_weight
 
     def _is_in_bounds(self, point: Point2D) -> bool:
         return 0.0 <= point[0] <= self.world_size[0] and 0.0 <= point[1] <= self.world_size[1]
@@ -180,9 +209,28 @@ class PpoRolloutEvaluator:
         goal_xy: Point2D,
         obstacles: list[RectObstacle],
         previous_command: Command | None,
-    ) -> tuple[float, bool, bool, float, float]:
+        path_points: tuple[Point2D, ...] | None,
+        path_target_xy: Point2D | None,
+    ) -> tuple[object, ...]:
         if not trajectory:
-            return -1e9, True, True, float("inf"), -1.0
+            return (
+                -1e9,
+                True,
+                True,
+                float("inf"),
+                -1.0,
+                0.0,
+                0.0,
+                500.0,
+                250.0,
+                0.0,
+                0.0,
+                0.0,
+                float("inf"),
+                float("inf"),
+                0.0,
+                0.0,
+            )
 
         inflated_obstacles = inflate_obstacles(obstacles, self.obstacle_inflation)
         start_distance = math.hypot(goal_xy[0] - trajectory[0].x, goal_xy[1] - trajectory[0].y)
@@ -193,6 +241,8 @@ class PpoRolloutEvaluator:
         obstacle_proximity_penalty = 0.0
         yaw_rate_penalty = 0.0
         command_change_penalty = 0.0
+        final_path_distance = float("inf")
+        path_target_distance = float("inf")
         last_command = previous_command
 
         for pose_sample in trajectory:
@@ -215,21 +265,50 @@ class PpoRolloutEvaluator:
                 command_change_penalty += abs(command[0] - last_command[0]) + 0.5 * abs(command[2] - last_command[2])
             last_command = command
 
-        progress_reward = 6.0 * (start_distance - final_distance)
+        if path_points:
+            final_path_distance = point_to_polyline_distance((trajectory[-1].x, trajectory[-1].y), path_points)
+        if path_target_xy is not None:
+            start_path_target_distance = math.hypot(path_target_xy[0] - trajectory[0].x, path_target_xy[1] - trajectory[0].y)
+            path_target_distance = math.hypot(path_target_xy[0] - trajectory[-1].x, path_target_xy[1] - trajectory[-1].y)
+            path_progress_reward = self.path_weight * (start_path_target_distance - path_target_distance)
+        else:
+            path_progress_reward = 0.0
+        path_tracking_penalty = self.path_weight * final_path_distance if math.isfinite(final_path_distance) else 0.0
+
+        progress_reward = self.goal_weight * (start_distance - final_distance)
         goal_bonus = 100.0 if final_distance <= self.goal_radius else 0.0
         collision_penalty = 500.0 if collided else 0.0
         out_of_bounds_penalty = 250.0 if out_of_bounds else 0.0
         score = (
             progress_reward
             + goal_bonus
-            - 3.0 * final_distance
+            - 0.5 * self.goal_weight * final_distance
             - collision_penalty
             - out_of_bounds_penalty
-            - 10.0 * obstacle_proximity_penalty
+            - self.clearance_weight * obstacle_proximity_penalty
             - 0.35 * yaw_rate_penalty
             - 0.50 * command_change_penalty
+            + path_progress_reward
+            - path_tracking_penalty
         )
-        return score, collided, out_of_bounds, final_distance, min_clearance
+        return (
+            score,
+            collided,
+            out_of_bounds,
+            final_distance,
+            min_clearance,
+            progress_reward,
+            goal_bonus,
+            collision_penalty,
+            out_of_bounds_penalty,
+            obstacle_proximity_penalty,
+            yaw_rate_penalty,
+            command_change_penalty,
+            final_path_distance,
+            path_target_distance,
+            path_progress_reward,
+            path_tracking_penalty,
+        )
 
     def evaluate_rollout(
         self,
@@ -240,6 +319,8 @@ class PpoRolloutEvaluator:
         goal_xy: Point2D,
         obstacles: list[RectObstacle],
         previous_command: Command | None,
+        path_points: tuple[Point2D, ...] | None,
+        path_target_xy: Point2D | None,
         restore_fn: Callable[[PolicyStateSnapshot], None],
         step_command_fn: Callable[[Command, float], tuple[PoseSample, ...]],
         get_pose_fn: Callable[[], PoseSample],
@@ -251,8 +332,25 @@ class PpoRolloutEvaluator:
             for command in command_sequence:
                 trajectory.extend(step_command_fn(command, command_duration))
 
-            score, collided, out_of_bounds, final_distance, min_clearance = self._score_trajectory(
-                tuple(trajectory), command_sequence, goal_xy, obstacles, previous_command
+            (
+                score,
+                collided,
+                out_of_bounds,
+                final_distance,
+                min_clearance,
+                progress_reward,
+                goal_bonus,
+                collision_penalty,
+                out_of_bounds_penalty,
+                obstacle_proximity_penalty,
+                yaw_rate_penalty,
+                command_change_penalty,
+                final_path_distance,
+                path_target_distance,
+                path_progress_reward,
+                path_tracking_penalty,
+            ) = self._score_trajectory(
+                tuple(trajectory), command_sequence, goal_xy, obstacles, previous_command, path_points, path_target_xy
             )
             restore_fn(snapshot)
             restored_pose = get_pose_fn()
@@ -267,6 +365,17 @@ class PpoRolloutEvaluator:
                 min_clearance=min_clearance,
                 restore_error=restore_error,
                 planning_failed=False,
+                goal_progress_reward=progress_reward,
+                goal_bonus=goal_bonus,
+                collision_penalty=collision_penalty,
+                out_of_bounds_penalty=out_of_bounds_penalty,
+                obstacle_proximity_penalty=obstacle_proximity_penalty,
+                yaw_rate_penalty=yaw_rate_penalty,
+                command_change_penalty=command_change_penalty,
+                final_path_distance=final_path_distance,
+                path_target_distance=path_target_distance,
+                path_progress_reward=path_progress_reward,
+                path_tracking_penalty=path_tracking_penalty,
             )
         except Exception:
             return PpoRolloutResult(
@@ -279,6 +388,8 @@ class PpoRolloutEvaluator:
                 min_clearance=-1.0,
                 restore_error=PoseError(dx=float("inf"), dy=float("inf"), dz=float("inf"), dyaw=float("inf")),
                 planning_failed=True,
+                collision_penalty=500.0,
+                out_of_bounds_penalty=250.0,
             )
 
 
