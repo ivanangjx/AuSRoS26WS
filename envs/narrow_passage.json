@@ -1,0 +1,12 @@
+{
+  "name": "narrow_passage",
+  "world_size": [10.0, 10.0],
+  "start": [1.0, 1.0],
+  "goal": [8.5, 8.5],
+  "goal_radius": 0.5,
+  "obstacle_inflation": 0.25,
+  "obstacles": [
+    {"center": [5.0, 2.3], "size": [0.8, 4.6]},
+    {"center": [5.0, 7.5], "size": [0.8, 4.5]}
+  ]
+}

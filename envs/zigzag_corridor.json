@@ -1,0 +1,13 @@
+{
+  "name": "zigzag_corridor",
+  "world_size": [10.0, 10.0],
+  "start": [1.0, 1.0],
+  "goal": [9.0, 9.0],
+  "goal_radius": 0.5,
+  "obstacle_inflation": 0.45,
+  "obstacles": [
+    {"center": [3.0, 2.5], "size": [1.0, 4.0]},
+    {"center": [6.0, 7.0], "size": [1.0, 4.0]},
+    {"center": [7.8, 3.5], "size": [1.0, 3.0]}
+  ]
+}

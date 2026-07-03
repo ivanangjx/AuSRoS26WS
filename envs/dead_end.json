@@ -1,0 +1,13 @@
+{
+  "name": "dead_end",
+  "world_size": [10.0, 10.0],
+  "start": [1.0, 5.0],
+  "goal": [9.0, 5.0],
+  "goal_radius": 0.5,
+  "obstacle_inflation": 0.45,
+  "obstacles": [
+    {"center": [5.0, 5.0], "size": [0.8, 6.0]},
+    {"center": [7.0, 2.0], "size": [4.0, 0.8]},
+    {"center": [7.0, 8.0], "size": [4.0, 0.8]}
+  ]
+}
