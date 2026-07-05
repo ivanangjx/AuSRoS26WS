@@ -19,6 +19,14 @@ from followers.pure_pursuit import (
     compute_pure_pursuit_command,
 )
 from followers.sparse import SparseFollowerConfig, SparseFollowerResult, compute_sparse_command
+from kinodynamic_rrt_planner import (
+    KinoPolicyWeights,
+    KinoRrtResult,
+    KinoState,
+    KinodynamicRrtPlanner,
+    build_kinodynamic_action_primitives,
+    save_kinodynamic_plan,
+)
 from mcts_command_planner import (
     CommandMCTSPlanner,
     DEFAULT_ACTIONS,
@@ -79,6 +87,22 @@ DEFAULT_RRT_STEP_SIZE_M = 0.5
 DEFAULT_RRT_GOAL_BIAS = 0.10
 DEFAULT_RRT_MAX_ITERS = 3000
 DEFAULT_RRT_SMOOTH_ITERS = 100
+DEFAULT_KINO_MAX_ITERS = 4000
+DEFAULT_KINO_STEP_DURATION_S = 0.6
+DEFAULT_KINO_DT_S = 0.1
+DEFAULT_KINO_GOAL_RADIUS_M = 0.5
+DEFAULT_KINO_GOAL_BIAS = 0.12
+DEFAULT_KINO_ACTION_SAMPLES = 0
+DEFAULT_KINO_OBSTACLE_INFLATION_M = 0.35
+DEFAULT_KINO_ROBOT_RADIUS_M = 0.25
+DEFAULT_KINO_EDGE_RESOLUTION_M = 0.1
+DEFAULT_KINO_DEBUG_EVERY = 200
+DEFAULT_KINO_SEED = 7
+DEFAULT_KINO_SAVE_PLAN = PROJECT_ROOT / "paths" / "latest_kino_rrt_plan.json"
+DEFAULT_KINO_POLICY_SMOOTHNESS_WEIGHT = 1.0
+DEFAULT_KINO_POLICY_LIMIT_WEIGHT = 0.5
+DEFAULT_KINO_POLICY_LATERAL_WEIGHT = 0.5
+DEFAULT_KINO_POLICY_YAWRATE_WEIGHT = 0.3
 MCTS_NUM_ROLLOUTS = 200
 MCTS_HORIZON_STEPS = 12
 MCTS_ROLLOUT_DT = 0.25
@@ -116,6 +140,9 @@ DEBUG_EVERY_N_STEPS = 100
 DEFAULT_CAMERA_PRIM_PATH = "/OmniverseKit_Persp"
 WORKSHOP_OBSTACLE_COLOR = (0.80, 0.05, 0.05)
 WORKSHOP_VISUAL_OBSTACLE_HEIGHT_M = 0.7
+KINODYNAMIC_PLANNER_CHOICES = ("kino_rrt", "kino_rrt_lite", "kino_rrt_policy")
+ALL_PLANNER_CHOICES = ("rrt", "mcts") + KINODYNAMIC_PLANNER_CHOICES
+KINODYNAMIC_PLANNER_ALIAS_MAP = {"kino_rrt": "kino_rrt_lite"}
 
 ARGS: argparse.Namespace | None = None
 SELECTED_ROBOT: RobotName = "spot"
@@ -145,6 +172,10 @@ torch = None
 class StageObstacleSpec:
     prim_path: str
     size: tuple[float, float]
+
+
+def is_kinodynamic_planner(planner_name: str) -> bool:
+    return planner_name in KINODYNAMIC_PLANNER_CHOICES
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -209,9 +240,70 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-yaw-rate", type=positive_float, default=None, help="Maximum yaw-rate command in rad/s.")
     parser.add_argument(
         "--planner",
-        choices=("rrt", "mcts"),
+        choices=ALL_PLANNER_CHOICES,
         default="rrt",
-        help="Use RRT path following or online command-space planning.",
+        help="Use geometric RRT path following, kinodynamic RRT command planning, or online MCTS command planning.",
+    )
+    parser.add_argument("--kino-max-iters", type=int, default=DEFAULT_KINO_MAX_ITERS, help="Maximum kinodynamic RRT expansion attempts.")
+    parser.add_argument(
+        "--kino-step-duration",
+        type=positive_float,
+        default=DEFAULT_KINO_STEP_DURATION_S,
+        help="How long to hold each kinodynamic RRT command during planning and execution.",
+    )
+    parser.add_argument("--kino-dt", type=positive_float, default=DEFAULT_KINO_DT_S, help="Analytic kinodynamic rollout timestep in seconds.")
+    parser.add_argument("--kino-goal-radius", type=positive_float, default=DEFAULT_KINO_GOAL_RADIUS_M, help="Goal radius for kinodynamic RRT success.")
+    parser.add_argument("--kino-goal-bias", type=float, default=DEFAULT_KINO_GOAL_BIAS, help="Goal sampling bias for kinodynamic RRT in [0, 1].")
+    parser.add_argument("--kino-action-samples", type=int, default=DEFAULT_KINO_ACTION_SAMPLES, help="Extra random command samples per kinodynamic RRT iteration.")
+    parser.add_argument(
+        "--kino-obstacle-inflation",
+        type=nonnegative_float,
+        default=DEFAULT_KINO_OBSTACLE_INFLATION_M,
+        help="Obstacle inflation used by kinodynamic RRT collision checks.",
+    )
+    parser.add_argument(
+        "--kino-robot-radius",
+        type=nonnegative_float,
+        default=DEFAULT_KINO_ROBOT_RADIUS_M,
+        help="Robot radius used by kinodynamic RRT collision checks.",
+    )
+    parser.add_argument(
+        "--kino-edge-resolution",
+        type=positive_float,
+        default=DEFAULT_KINO_EDGE_RESOLUTION_M,
+        help="Spatial resolution for kinodynamic RRT edge collision sampling.",
+    )
+    parser.add_argument("--kino-debug-every", type=int, default=DEFAULT_KINO_DEBUG_EVERY, help="Print kinodynamic RRT planning/execution updates every N iterations or control steps; 0 disables them.")
+    parser.add_argument("--kino-seed", type=int, default=DEFAULT_KINO_SEED, help="Deterministic seed for kinodynamic RRT planning.")
+    parser.add_argument(
+        "--kino-save-plan",
+        type=str,
+        default=str(DEFAULT_KINO_SAVE_PLAN),
+        help="Optional JSON file for the latest kinodynamic RRT plan; pass an empty string to disable saving.",
+    )
+    parser.add_argument(
+        "--kino-policy-smoothness-weight",
+        type=nonnegative_float,
+        default=DEFAULT_KINO_POLICY_SMOOTHNESS_WEIGHT,
+        help="Smoothness penalty weight for kino_rrt_policy only.",
+    )
+    parser.add_argument(
+        "--kino-policy-limit-weight",
+        type=nonnegative_float,
+        default=DEFAULT_KINO_POLICY_LIMIT_WEIGHT,
+        help="Command-limit penalty weight for kino_rrt_policy only.",
+    )
+    parser.add_argument(
+        "--kino-policy-lateral-weight",
+        type=nonnegative_float,
+        default=DEFAULT_KINO_POLICY_LATERAL_WEIGHT,
+        help="Lateral-velocity penalty weight for kino_rrt_policy only.",
+    )
+    parser.add_argument(
+        "--kino-policy-yawrate-weight",
+        type=nonnegative_float,
+        default=DEFAULT_KINO_POLICY_YAWRATE_WEIGHT,
+        help="Yaw-rate penalty weight for kino_rrt_policy only.",
     )
     parser.add_argument(
         "--mcts-rollout-model",
@@ -456,6 +548,10 @@ def configure_demo(args: argparse.Namespace, argv: list[str]) -> None:
         args.robot = "spot"
     elif args.h1:
         args.robot = "h1"
+    if args.planner in KINODYNAMIC_PLANNER_ALIAS_MAP:
+        aliased_planner = KINODYNAMIC_PLANNER_ALIAS_MAP[args.planner]
+        print(f"{args.planner}: using backwards-compatible alias for {aliased_planner}.")
+        args.planner = aliased_planner
 
     if args.warmup_steps < 0:
         raise SystemExit("--warmup-steps must be greater than or equal to 0.")
@@ -463,6 +559,14 @@ def configure_demo(args: argparse.Namespace, argv: list[str]) -> None:
         raise SystemExit("--max-steps must be greater than or equal to 0.")
     if args.mcts_debug_every < 0:
         raise SystemExit("--mcts-debug-every must be greater than or equal to 0.")
+    if args.kino_max_iters < 0:
+        raise SystemExit("--kino-max-iters must be greater than or equal to 0.")
+    if args.kino_action_samples < 0:
+        raise SystemExit("--kino-action-samples must be greater than or equal to 0.")
+    if args.kino_debug_every < 0:
+        raise SystemExit("--kino-debug-every must be greater than or equal to 0.")
+    if not 0.0 <= args.kino_goal_bias <= 1.0:
+        raise SystemExit("--kino-goal-bias must be in [0, 1].")
     if args.robot != "spot" and args.mcts_rollout_model == "ppo":
         raise SystemExit("PPO rollout planning is currently supported only for --robot spot.")
 
@@ -500,6 +604,28 @@ def configure_demo(args: argparse.Namespace, argv: list[str]) -> None:
             print(
                 "mcts: ignoring --path-source/--path-file for command generation; "
                 "use --mcts-guide-path for optional soft path guidance."
+            )
+    elif is_kinodynamic_planner(args.planner):
+        scene_config = scene_config_from_environment(
+            requested_environment,
+            waypoints=tuple(),
+            path_source="none",
+            loaded_path_file=None,
+            fallback_used=False,
+            environment_source="env_file",
+            planning_problem_source="env_file",
+            guide_path_file=None,
+            guide_path_source="none",
+        )
+        if args.follower_explicit:
+            print(
+                f"{args.planner}: --follower {args.follower} is ignored for command generation; "
+                "kinodynamic RRT planners directly execute command plans and bypass follower command generation."
+            )
+        if args.path_source_explicit or args.path_file_explicit:
+            print(
+                f"{args.planner}: ignoring --path-source/--path-file for command generation; "
+                "these planners use the environment problem from --env and do not require --path-file."
             )
     else:
         scene_config = load_scene_config(
@@ -541,6 +667,27 @@ def print_run_configuration(args: argparse.Namespace, scene_config: SceneConfig)
     print(f"warmup_steps: {args.warmup_steps}")
     print(f"runtime_max_steps: {args.max_steps}")
     print(f"planner: {args.planner}")
+    if is_kinodynamic_planner(args.planner):
+        print(f"planner={args.planner}")
+        print(f"planning_problem_source={scene_config.planning_problem_source}")
+        print(f"env_file={scene_config.environment_path}")
+        if args.planner == "kino_rrt_policy":
+            print("kino_rrt_policy: policy-aware command-space planner")
+            print("kino_rrt_policy: using policy-aware command penalties; no simulator reset rollout is used.")
+        else:
+            print("kino_rrt_lite: command-space one-shot planner using analytic SE(2) rollouts")
+        print(
+            f"kino_active: max_iters={args.kino_max_iters} step_duration={args.kino_step_duration:.2f} "
+            f"dt={args.kino_dt:.2f} goal_radius={args.kino_goal_radius:.2f} goal_bias={args.kino_goal_bias:.2f} "
+            f"action_samples={args.kino_action_samples} obstacle_inflation={args.kino_obstacle_inflation:.2f} "
+            f"robot_radius={args.kino_robot_radius:.2f} edge_resolution={args.kino_edge_resolution:.2f} "
+            f"debug_every={args.kino_debug_every} seed={args.kino_seed} save_plan={args.kino_save_plan!r}"
+        )
+        print(
+            f"kino_policy_weights: smoothness={args.kino_policy_smoothness_weight:.2f} "
+            f"limit={args.kino_policy_limit_weight:.2f} lateral={args.kino_policy_lateral_weight:.2f} "
+            f"yawrate={args.kino_policy_yawrate_weight:.2f}"
+        )
     print(f"mcts_rollout_model: {args.mcts_rollout_model}")
     print(
         f"mcts_defaults: rollouts={MCTS_NUM_ROLLOUTS} horizon={MCTS_HORIZON_STEPS} "
@@ -1041,6 +1188,12 @@ class RobotPolicyController:
         self.path_visuals_stale = False
         self.active_waypoints = tuple(scene_config.waypoints)
         self.planning_start_pose: PoseSample | None = None
+        self.kino_planner = None
+        self.kino_plan_result: KinoRrtResult | None = None
+        self.kino_command_elapsed_s = 0.0
+        self.kino_command_index = 0
+        self.kino_stop_reason: str | None = None
+        self.kino_plan_saved_to: str | None = None
         self.mcts_planner = None
         self.mcts_rollout_model = ARGS.mcts_rollout_model
         self.ppo_rollout_planner = None
@@ -1073,7 +1226,9 @@ class RobotPolicyController:
         self.max_vy = ROBOT_LIMITS.max_vy
         self.max_yaw_rate = ROBOT_LIMITS.max_yaw_rate
         self.supports_lateral_velocity = ROBOT_DEFAULTS.supports_lateral_velocity
-        if self.planner_mode == "mcts":
+        if is_kinodynamic_planner(self.planner_mode):
+            self.kino_planner = self._build_kinodynamic_planner()
+        elif self.planner_mode == "mcts":
             self.mcts_planner = self._build_mcts_command_planner()
             if self.mcts_rollout_model == "ppo" and self.robot_name == "spot":
                 self.ppo_rollout_planner = self._build_ppo_rollout_planner()
@@ -1266,6 +1421,108 @@ class RobotPolicyController:
             goal_radius=self.scene_config.goal_radius,
             max_iters=DEFAULT_RRT_MAX_ITERS,
             seed=7 + self.replan_count + 1,
+        )
+
+    def _build_kinodynamic_planner(self) -> KinodynamicRrtPlanner:
+        mode = "policy" if self.planner_mode == "kino_rrt_policy" else "lite"
+        actions = build_kinodynamic_action_primitives(
+            max_vx=self.max_vx,
+            max_vy=self.max_vy,
+            max_yaw_rate=self.max_yaw_rate,
+            supports_lateral_velocity=self.supports_lateral_velocity,
+            sanitize_command=self._sanitize_command,
+        )
+        planner = KinodynamicRrtPlanner(
+            world_size=self.scene_config.world_size,
+            obstacles=[RectObstacle(center=obstacle.center, size=obstacle.size) for obstacle in self.scene_config.obstacles],
+            command_limits=(self.max_vx, self.max_vy, self.max_yaw_rate),
+            action_primitives=actions,
+            mode=mode,
+            max_iters=ARGS.kino_max_iters,
+            step_duration=ARGS.kino_step_duration,
+            dt=ARGS.kino_dt,
+            goal_radius=ARGS.kino_goal_radius,
+            goal_bias=ARGS.kino_goal_bias,
+            action_samples=ARGS.kino_action_samples,
+            obstacle_inflation=ARGS.kino_obstacle_inflation,
+            robot_radius=ARGS.kino_robot_radius,
+            edge_resolution=ARGS.kino_edge_resolution,
+            debug_every=ARGS.kino_debug_every,
+            seed=ARGS.kino_seed,
+            policy_weights=KinoPolicyWeights(
+                smoothness_weight=ARGS.kino_policy_smoothness_weight,
+                limit_weight=ARGS.kino_policy_limit_weight,
+                lateral_weight=ARGS.kino_policy_lateral_weight,
+                yawrate_weight=ARGS.kino_policy_yawrate_weight,
+            ),
+            policy_rollout_scorer=None,
+        )
+        print(
+            f"{self.planner_mode}: action_primitives={len(actions)} step_duration={ARGS.kino_step_duration:.2f} "
+            f"dt={ARGS.kino_dt:.2f} goal_radius={ARGS.kino_goal_radius:.2f}"
+        )
+        return planner
+
+    def _current_kino_state(self) -> KinoState:
+        robot_x, robot_y, _, robot_yaw = self._get_base_pose()
+        return KinoState(x=robot_x, y=robot_y, yaw=robot_yaw)
+
+    def _plan_kinodynamic_commands(self) -> None:
+        if self.kino_planner is None:
+            raise RuntimeError("Kinodynamic planner mode was requested but the planner was not initialized.")
+        if self.kino_plan_result is not None or self.kino_stop_reason is not None:
+            return
+
+        start_state = self._current_kino_state()
+        goal_xy = self.scene_config.goal_xy
+        if self.planner_mode == "kino_rrt_policy" and not self.kino_planner.uses_policy_rollout_hook:
+            print("kino_rrt_policy: using policy-aware command penalties; no simulator reset rollout is used.")
+        print(
+            f"{self.planner_mode}: start=({start_state.x:.2f},{start_state.y:.2f},{start_state.yaw:.2f}) "
+            f"goal=({goal_xy[0]:.2f},{goal_xy[1]:.2f})"
+        )
+        self.kino_plan_result = self.kino_planner.plan(start=start_state, goal_xy=goal_xy)
+        print(f"{self.planner_mode}: success={str(self.kino_plan_result.success).lower()} reason={self.kino_plan_result.reason}")
+        print(
+            f"{self.planner_mode}: nodes={self.kino_plan_result.node_count} commands={len(self.kino_plan_result.commands)} "
+            f"path_length={self.kino_plan_result.path_length:.2f} planning_time={self.kino_plan_result.planning_time:.3f}s"
+        )
+        if ARGS.kino_save_plan:
+            save_kinodynamic_plan(
+                result=self.kino_plan_result,
+                save_path=ARGS.kino_save_plan,
+                planner_name=self.planner_mode,
+                environment_name=self.scene_config.environment_name,
+                environment_path=self.scene_config.environment_path,
+                start=start_state,
+                goal=goal_xy,
+            )
+            self.kino_plan_saved_to = ARGS.kino_save_plan
+            print(f"{self.planner_mode}: saved_plan={self.kino_plan_saved_to}")
+        if not self.kino_plan_result.success:
+            self.kino_stop_reason = f"planning_failed:{self.kino_plan_result.reason}"
+            return
+        self.kino_command_index = 0
+        self.kino_command_elapsed_s = 0.0
+
+    def _runtime_kino_collision(self, state: KinoState) -> bool:
+        if self.kino_planner is None:
+            return False
+        return self.kino_planner.is_state_in_collision(state)
+
+    def _log_kino_execution_status(
+        self,
+        *,
+        control_step: int,
+        command_index: int,
+        command_count: int,
+        goal_distance: float,
+        command: tuple[float, float, float],
+    ) -> None:
+        print(
+            f"kino_rrt_exec: planner={self.planner_mode} step={control_step} "
+            f"command_index={command_index}/{command_count} dist_to_goal={goal_distance:.2f} "
+            f"command=({command[0]:.2f},{command[1]:.2f},{command[2]:.2f})"
         )
 
     def _build_mcts_command_planner(self) -> CommandMCTSPlanner:
@@ -1707,6 +1964,11 @@ class RobotPolicyController:
                 self.current_waypoint_index = self._initial_waypoint_index(self.scene_config.start_xy)
                 self.dense_waypoints = resample_path(self.active_waypoints, self.dense_spacing)
                 self.current_path_index = self._initial_path_index(self.scene_config.start_xy)
+                self.kino_plan_result = None
+                self.kino_command_elapsed_s = 0.0
+                self.kino_command_index = 0
+                self.kino_stop_reason = None
+                self.kino_plan_saved_to = None
                 print("DEBUG: initializing policy: done")
                 print(f"{self.robot_name} initialized with the official policy lifecycle.")
                 return
@@ -1738,6 +2000,8 @@ class RobotPolicyController:
                 if self.warmup_step_count >= ARGS.warmup_steps:
                     print("DEBUG: finished warmup")
                     self._record_planning_start_pose()
+                    if is_kinodynamic_planner(self.planner_mode):
+                        self._plan_kinodynamic_commands()
                     self.phase = Phase.SMOKE_FORWARD if self.mode == "smoke" else Phase.WAYPOINT_FOLLOWING
                     self.phase_elapsed_s = 0.0
                     self.following_elapsed_s = 0.0
@@ -1757,6 +2021,47 @@ class RobotPolicyController:
                     f"follower={self.follower} phase={Phase.WAYPOINT_FOLLOWING.value}"
                 )
                 self.following_elapsed_s += dt
+                if is_kinodynamic_planner(self.planner_mode):
+                    robot_x, robot_y, robot_z, robot_yaw = self._get_base_pose()
+                    goal_distance = math.hypot(self.scene_config.goal_xy[0] - robot_x, self.scene_config.goal_xy[1] - robot_y)
+                    if goal_distance < self.scene_config.goal_radius:
+                        self.phase = Phase.GOAL_REACHED
+                        self._set_command(0.0, 0.0, 0.0)
+                        self.policy.forward(dt, self.command)
+                        return
+                    current_state = KinoState(x=robot_x, y=robot_y, yaw=robot_yaw)
+                    if self._runtime_kino_collision(current_state):
+                        self.kino_stop_reason = "collision_or_bounds"
+                        self._set_command(0.0, 0.0, 0.0)
+                        self.policy.forward(dt, self.command)
+                        return
+                    if self.kino_plan_result is None or not self.kino_plan_result.success:
+                        self.kino_stop_reason = self.kino_stop_reason or "planning_failed"
+                        self._set_command(0.0, 0.0, 0.0)
+                        self.policy.forward(dt, self.command)
+                        return
+                    if self.kino_command_index >= len(self.kino_plan_result.commands):
+                        self.kino_stop_reason = "plan_exhausted"
+                        self._set_command(0.0, 0.0, 0.0)
+                        self.policy.forward(dt, self.command)
+                        return
+                    vx, vy, yaw_rate = self.kino_plan_result.commands[self.kino_command_index]
+                    self._set_command(vx, vy, yaw_rate)
+                    self.policy.forward(dt, self.command)
+                    self.physics_step_count += 1
+                    if ARGS.kino_debug_every > 0 and self.physics_step_count % ARGS.kino_debug_every == 0:
+                        self._log_kino_execution_status(
+                            control_step=self.physics_step_count,
+                            command_index=self.kino_command_index + 1,
+                            command_count=len(self.kino_plan_result.commands),
+                            goal_distance=goal_distance,
+                            command=(vx, vy, yaw_rate),
+                        )
+                    self.kino_command_elapsed_s += dt
+                    while self.kino_command_elapsed_s >= ARGS.kino_step_duration and self.kino_command_index < len(self.kino_plan_result.commands):
+                        self.kino_command_elapsed_s -= ARGS.kino_step_duration
+                        self.kino_command_index += 1
+                    return
                 if self.planner_mode == "mcts":
                     if self.mcts_rollout_model == "ppo":
                         robot_x, robot_y, robot_z, robot_yaw = self._get_base_pose()
@@ -1935,6 +2240,9 @@ class RobotPolicyController:
                 if self.phase == Phase.GOAL_REACHED:
                     exit_reason = "done"
                     break
+                if self.kino_stop_reason is not None:
+                    exit_reason = self.kino_stop_reason
+                    break
                 if control_steps >= ARGS.max_steps and self.phase in (Phase.SMOKE_FORWARD, Phase.WAYPOINT_FOLLOWING):
                     exit_reason = "max_steps"
                     break
@@ -1964,6 +2272,12 @@ class RobotPolicyController:
             print("Reached the final waypoint and stopped in the goal region.")
         elif self.phase == Phase.GOAL_REACHED and self.mode == "smoke":
             print("Smoke test complete.")
+        elif exit_reason == "plan_exhausted":
+            print("Kinodynamic command plan was exhausted before the goal was reached.")
+        elif exit_reason.startswith("planning_failed"):
+            print(f"Kinodynamic planning failed: {exit_reason.split(':', 1)[1] if ':' in exit_reason else exit_reason}.")
+        elif exit_reason == "collision_or_bounds":
+            print("Stopped kinodynamic execution after the robot entered collision or left the world bounds.")
         elif exit_reason == "max_steps":
             print(f"Stopped after {ARGS.max_steps} control steps.")
         else:
