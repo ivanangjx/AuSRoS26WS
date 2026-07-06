@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
+import tempfile
 
 from kinodynamic_rrt_planner import (
     KinoPolicyWeights,
@@ -14,7 +16,7 @@ from kinodynamic_rrt_planner import (
     build_kinodynamic_action_primitives,
 )
 from rrt_planner import RectObstacle
-from utils.path_io import load_environment_config
+from utils.path_io import ObstacleSpec, SceneDefaults, load_environment_config, load_saved_path_for_guidance
 
 
 def assert_commands_within_limits(commands: list[tuple[float, float, float]], limits: tuple[float, float, float]) -> None:
@@ -25,7 +27,30 @@ def assert_commands_within_limits(commands: list[tuple[float, float, float]], li
         assert abs(command[2]) <= limits[2] + 1e-6, f"yaw_rate exceeds limit: {command!r}"
 
 
-def build_planner(*, mode: str, supports_lateral_velocity: bool, limits: tuple[float, float, float]) -> KinodynamicRrtPlanner:
+def build_scene_defaults() -> SceneDefaults:
+    return SceneDefaults(
+        default_waypoints=((1.0, 1.0), (2.0, 1.0), (2.0, 4.0), (5.5, 4.0), (8.5, 8.5)),
+        default_world_size=(10.0, 10.0),
+        default_start_xy=(1.0, 1.0),
+        default_goal_xy=(8.5, 8.5),
+        default_goal_radius=0.5,
+        default_obstacle_inflation=0.6,
+        default_obstacles=(
+            ObstacleSpec(center=(3.6, 2.6), size=(0.9, 1.1)),
+            ObstacleSpec(center=(6.8, 6.0), size=(1.0, 0.8)),
+        ),
+    )
+
+
+def build_planner(
+    *,
+    mode: str,
+    supports_lateral_velocity: bool,
+    limits: tuple[float, float, float],
+    guide_path: tuple[tuple[float, float], ...] | None = None,
+    guide_weight: float = 0.0,
+    guide_sample_rate: float = 0.0,
+) -> KinodynamicRrtPlanner:
     env = load_environment_config(Path("envs/narrow_passage.json"))
     actions = build_kinodynamic_action_primitives(
         max_vx=limits[0],
@@ -50,6 +75,9 @@ def build_planner(*, mode: str, supports_lateral_velocity: bool, limits: tuple[f
         edge_resolution=0.1,
         debug_every=0,
         seed=7,
+        guide_path=guide_path,
+        guide_weight=guide_weight,
+        guide_sample_rate=guide_sample_rate,
         policy_weights=KinoPolicyWeights(),
     )
 
@@ -69,6 +97,36 @@ def main() -> int:
     assert lite_result.success, f"kino_rrt_lite failed unexpectedly: {lite_result.reason}"
     assert_commands_within_limits(lite_result.commands, spot_limits)
     assert math.dist((lite_result.states[-1].x, lite_result.states[-1].y), goal_xy) <= 0.5 + 1e-6
+
+    scene_defaults = build_scene_defaults()
+    guide_path = load_saved_path_for_guidance(Path("paths/narrow_passage_sparse_failure.json"), defaults=scene_defaults)
+    assert len(guide_path.waypoints) >= 2, "Expected guide path to contain at least two waypoints"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        raw_only_path = Path(tmpdir) / "raw_only_guide.json"
+        raw_only_payload = json.loads(Path("paths/narrow_passage_sparse_failure.json").read_text(encoding="utf-8"))
+        raw_only_payload.pop("smoothed_path", None)
+        raw_only_path.write_text(json.dumps(raw_only_payload), encoding="utf-8")
+        raw_only_guide = load_saved_path_for_guidance(raw_only_path, defaults=scene_defaults)
+    assert len(raw_only_guide.waypoints) >= 2, "Expected raw_path fallback to load a guide path"
+
+    guided_lite_planner = build_planner(
+        mode="lite",
+        supports_lateral_velocity=True,
+        limits=spot_limits,
+        guide_path=guide_path.waypoints,
+        guide_weight=4.0,
+        guide_sample_rate=0.35,
+    )
+    guided_lite_result = guided_lite_planner.plan(start=start_state, goal_xy=goal_xy)
+    print(
+        f"kino_rrt_lite guided smoke: success={guided_lite_result.success} reason={guided_lite_result.reason} "
+        f"nodes={guided_lite_result.node_count} commands={len(guided_lite_result.commands)} "
+        f"guide_waypoints={len(guide_path.waypoints)}"
+    )
+    assert guided_lite_result.success, f"guided kino_rrt_lite failed unexpectedly: {guided_lite_result.reason}"
+    assert_commands_within_limits(guided_lite_result.commands, spot_limits)
+    assert math.dist((guided_lite_result.states[-1].x, guided_lite_result.states[-1].y), goal_xy) <= 0.5 + 1e-6
 
     policy_planner = build_planner(mode="policy", supports_lateral_velocity=True, limits=spot_limits)
     policy_result = policy_planner.plan(start=start_state, goal_xy=goal_xy)

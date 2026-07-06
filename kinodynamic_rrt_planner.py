@@ -13,7 +13,7 @@ import time
 from typing import Callable
 
 from rrt_planner import RectObstacle, inflate_obstacles
-from utils.geometry import clamp, wrap_to_pi
+from utils.geometry import clamp, point_to_polyline_distance, wrap_to_pi
 
 
 Point2D = tuple[float, float]
@@ -54,6 +54,9 @@ class KinoPlannerParameters:
     seed: int
     command_limits: Command
     action_primitive_count: int
+    guide_waypoint_count: int
+    guide_weight: float
+    guide_sample_rate: float
     policy_weights: KinoPolicyWeights
 
 
@@ -206,6 +209,9 @@ class KinodynamicRrtPlanner:
         edge_resolution: float = 0.1,
         debug_every: int = 200,
         seed: int = 7,
+        guide_path: tuple[Point2D, ...] | None = None,
+        guide_weight: float = 0.0,
+        guide_sample_rate: float = 0.0,
         policy_weights: KinoPolicyWeights | None = None,
         policy_rollout_scorer: PolicyRolloutScorer | None = None,
     ) -> None:
@@ -227,12 +233,19 @@ class KinodynamicRrtPlanner:
         self.edge_resolution = edge_resolution
         self.debug_every = debug_every
         self.seed = seed
+        self.guide_path = tuple(guide_path or ())
+        self.guide_weight = max(0.0, guide_weight)
+        self.guide_sample_rate = clamp(guide_sample_rate, 0.0, 1.0) if len(self.guide_path) >= 2 else 0.0
         self.policy_weights = policy_weights or KinoPolicyWeights()
         self.policy_rollout_scorer = policy_rollout_scorer
         self.inflated_obstacles = inflate_obstacles(
             self.original_obstacles,
             self.obstacle_inflation * 0.5,
         )
+        self._guide_segment_lengths = tuple(
+            math.dist(start_xy, end_xy) for start_xy, end_xy in zip(self.guide_path[:-1], self.guide_path[1:])
+        )
+        self._guide_total_length = sum(self._guide_segment_lengths)
         self._rng = random.Random(seed)
 
     @property
@@ -255,6 +268,9 @@ class KinodynamicRrtPlanner:
             seed=self.seed,
             command_limits=self.command_limits,
             action_primitive_count=len(self.action_primitives),
+            guide_waypoint_count=len(self.guide_path),
+            guide_weight=self.guide_weight,
+            guide_sample_rate=self.guide_sample_rate,
             policy_weights=self.policy_weights,
         )
 
@@ -264,10 +280,45 @@ class KinodynamicRrtPlanner:
     def _sample_target(self, goal_xy: Point2D) -> KinoState:
         if self._rng.random() < self.goal_bias:
             return KinoState(x=goal_xy[0], y=goal_xy[1], yaw=self._rng.uniform(-math.pi, math.pi))
+        if self._guide_total_length > 1e-6 and self.guide_sample_rate > 0.0 and self._rng.random() < self.guide_sample_rate:
+            return self._sample_guide_target()
         return KinoState(
             x=self._rng.uniform(0.0, self.world_size[0]),
             y=self._rng.uniform(0.0, self.world_size[1]),
             yaw=self._rng.uniform(-math.pi, math.pi),
+        )
+
+    def _sample_guide_target(self) -> KinoState:
+        if len(self.guide_path) < 2 or self._guide_total_length <= 1e-6:
+            waypoint = self.guide_path[0] if self.guide_path else (0.0, 0.0)
+            return KinoState(x=waypoint[0], y=waypoint[1], yaw=self._rng.uniform(-math.pi, math.pi))
+
+        target_distance = self._rng.uniform(0.0, self._guide_total_length)
+        traversed_distance = 0.0
+        segment_index = len(self._guide_segment_lengths) - 1
+        for index, segment_length in enumerate(self._guide_segment_lengths):
+            if traversed_distance + segment_length >= target_distance:
+                segment_index = index
+                break
+            traversed_distance += segment_length
+
+        start_xy = self.guide_path[segment_index]
+        end_xy = self.guide_path[segment_index + 1]
+        segment_dx = end_xy[0] - start_xy[0]
+        segment_dy = end_xy[1] - start_xy[1]
+        segment_length = max(self._guide_segment_lengths[segment_index], 1e-6)
+        alpha = clamp((target_distance - traversed_distance) / segment_length, 0.0, 1.0)
+        base_x = start_xy[0] + alpha * segment_dx
+        base_y = start_xy[1] + alpha * segment_dy
+
+        normal_x = -segment_dy / segment_length
+        normal_y = segment_dx / segment_length
+        lateral_offset = self._rng.uniform(-0.35, 0.35)
+        yaw = math.atan2(segment_dy, segment_dx) + self._rng.uniform(-0.35 * math.pi, 0.35 * math.pi)
+        return KinoState(
+            x=clamp(base_x + lateral_offset * normal_x, 0.0, self.world_size[0]),
+            y=clamp(base_y + lateral_offset * normal_y, 0.0, self.world_size[1]),
+            yaw=wrap_to_pi(yaw),
         )
 
     def _state_distance(self, state: KinoState, target: KinoState) -> float:
@@ -374,6 +425,35 @@ class KinodynamicRrtPlanner:
             for start_state, end_state in zip(trajectory[:-1], trajectory[1:])
         )
 
+    def _guide_progress_distance(self, point_xy: Point2D) -> tuple[float, float]:
+        if len(self.guide_path) < 2:
+            return 0.0, float("inf")
+
+        best_distance = float("inf")
+        best_progress = 0.0
+        traversed_distance = 0.0
+        for start_xy, end_xy, segment_length in zip(self.guide_path[:-1], self.guide_path[1:], self._guide_segment_lengths):
+            if segment_length <= 1e-9:
+                traversed_distance += segment_length
+                continue
+            segment_dx = end_xy[0] - start_xy[0]
+            segment_dy = end_xy[1] - start_xy[1]
+            projection_alpha = (
+                ((point_xy[0] - start_xy[0]) * segment_dx + (point_xy[1] - start_xy[1]) * segment_dy)
+                / (segment_length * segment_length)
+            )
+            projection_alpha = clamp(projection_alpha, 0.0, 1.0)
+            projected_point = (
+                start_xy[0] + projection_alpha * segment_dx,
+                start_xy[1] + projection_alpha * segment_dy,
+            )
+            distance = math.dist(point_xy, projected_point)
+            if distance < best_distance:
+                best_distance = distance
+                best_progress = traversed_distance + projection_alpha * segment_length
+            traversed_distance += segment_length
+        return best_progress, best_distance
+
     def _policy_penalty(
         self,
         *,
@@ -418,6 +498,15 @@ class KinodynamicRrtPlanner:
         heading_error = abs(wrap_to_pi(heading_to_goal - child_state.yaw))
         trajectory_length = self._trajectory_length(trajectory)
         score = 1.8 * target_progress + 2.4 * goal_progress - 0.08 * trajectory_length - 0.05 * heading_error
+        if self.guide_weight > 0.0 and len(self.guide_path) >= 2:
+            parent_progress, parent_guide_distance = self._guide_progress_distance((parent_state.x, parent_state.y))
+            child_progress, child_guide_distance = self._guide_progress_distance((child_state.x, child_state.y))
+            guide_progress_reward = child_progress - parent_progress
+            guide_distance_reward = parent_guide_distance - child_guide_distance
+            guide_distance_penalty = point_to_polyline_distance((child_state.x, child_state.y), self.guide_path)
+            score += self.guide_weight * (
+                guide_progress_reward + 0.35 * guide_distance_reward - 0.50 * guide_distance_penalty
+            )
         if self.mode == "policy":
             score -= 0.10 * self._policy_penalty(previous_command=parent_node.command_from_parent, command=command)
             if self.policy_rollout_scorer is not None:

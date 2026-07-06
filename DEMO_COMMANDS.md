@@ -40,7 +40,9 @@ python -u ausros_planning_locomotion_demo.py \
   --max-steps 3000
 ```
 
-## 4. Spot kino_rrt_lite
+## 4. Spot kino_rrt_lite (unguided)
+
+Unguided `kino_rrt_lite` may struggle in narrow passages.
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51
@@ -53,7 +55,25 @@ python -u ausros_planning_locomotion_demo.py \
   --max-steps 3000
 ```
 
-## 5. Spot kino_rrt_policy
+## 5. Spot kino_rrt_lite (guided)
+
+Guided `kino_rrt_lite` uses the geometric RRT path as a soft corridor hint, while still planning velocity commands.
+
+```bash
+cd /home/u7160740/Projects/AusrosWS_isaac51
+python -u ausros_planning_locomotion_demo.py \
+  --robot spot \
+  --mode waypoint \
+  --planner kino_rrt_lite \
+  --env envs/narrow_passage.json \
+  --kino-guide-path paths/narrow_passage_sparse_failure.json \
+  --kino-guide-weight 4.0 \
+  --kino-guide-sample-rate 0.35 \
+  --warmup-steps 120 \
+  --max-steps 3000
+```
+
+## 6. Spot kino_rrt_policy
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51
@@ -66,7 +86,7 @@ python -u ausros_planning_locomotion_demo.py \
   --max-steps 3000
 ```
 
-## 6. Spot env-only MCTS
+## 7. Spot env-only MCTS
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51
@@ -80,7 +100,7 @@ python -u ausros_planning_locomotion_demo.py \
   --max-steps 3000
 ```
 
-## 7. Spot path-guided MCTS
+## 8. Spot path-guided MCTS
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51
@@ -95,7 +115,7 @@ python -u ausros_planning_locomotion_demo.py \
   --max-steps 3000
 ```
 
-## 8. Optional ANYmal and H1 kinodynamic commands
+## 9. Optional ANYmal and H1 kinodynamic commands
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51

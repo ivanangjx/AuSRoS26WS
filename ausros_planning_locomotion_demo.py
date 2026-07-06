@@ -58,6 +58,7 @@ from utils.path_io import (
     describe_environment_differences,
     env_arg_was_explicit,
     load_saved_path,
+    load_saved_path_for_guidance,
     load_requested_environment,
     load_scene_config,
     scene_config_from_environment,
@@ -99,6 +100,8 @@ DEFAULT_KINO_EDGE_RESOLUTION_M = 0.1
 DEFAULT_KINO_DEBUG_EVERY = 200
 DEFAULT_KINO_SEED = 7
 DEFAULT_KINO_SAVE_PLAN = PROJECT_ROOT / "paths" / "latest_kino_rrt_plan.json"
+DEFAULT_KINO_GUIDE_WEIGHT = 4.0
+DEFAULT_KINO_GUIDE_SAMPLE_RATE = 0.35
 DEFAULT_KINO_POLICY_SMOOTHNESS_WEIGHT = 1.0
 DEFAULT_KINO_POLICY_LIMIT_WEIGHT = 0.5
 DEFAULT_KINO_POLICY_LATERAL_WEIGHT = 0.5
@@ -280,6 +283,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default=str(DEFAULT_KINO_SAVE_PLAN),
         help="Optional JSON file for the latest kinodynamic RRT plan; pass an empty string to disable saving.",
+    )
+    parser.add_argument(
+        "--kino-guide-path",
+        type=Path,
+        default=None,
+        help="Optional saved geometric RRT path used only as a soft guide for kino_rrt_lite; the planning problem still comes from `--env`.",
+    )
+    parser.add_argument(
+        "--kino-guide-weight",
+        type=nonnegative_float,
+        default=0.0,
+        help="Weight on optional kino_rrt_lite guide-path scoring; 0 picks an automatic value when a guide path is provided.",
+    )
+    parser.add_argument(
+        "--kino-guide-sample-rate",
+        type=float,
+        default=DEFAULT_KINO_GUIDE_SAMPLE_RATE,
+        help="Fraction of kino_rrt_lite samples to bias near the guide path in [0, 1]; only active when a guide path is provided.",
     )
     parser.add_argument(
         "--kino-policy-smoothness-weight",
@@ -567,6 +588,8 @@ def configure_demo(args: argparse.Namespace, argv: list[str]) -> None:
         raise SystemExit("--kino-debug-every must be greater than or equal to 0.")
     if not 0.0 <= args.kino_goal_bias <= 1.0:
         raise SystemExit("--kino-goal-bias must be in [0, 1].")
+    if not 0.0 <= args.kino_guide_sample_rate <= 1.0:
+        raise SystemExit("--kino-guide-sample-rate must be in [0, 1].")
     if args.robot != "spot" and args.mcts_rollout_model == "ppo":
         raise SystemExit("PPO rollout planning is currently supported only for --robot spot.")
 
@@ -1432,6 +1455,28 @@ class RobotPolicyController:
             supports_lateral_velocity=self.supports_lateral_velocity,
             sanitize_command=self._sanitize_command,
         )
+        guide_path_waypoints: tuple[tuple[float, float], ...] = tuple()
+        guide_weight = 0.0
+        guide_sample_rate = 0.0
+        if mode == "lite" and ARGS.kino_guide_path is not None:
+            try:
+                saved_guide_path = load_saved_path_for_guidance(ARGS.kino_guide_path, defaults=build_scene_defaults())
+                guide_path_waypoints = saved_guide_path.waypoints
+                guide_weight = ARGS.kino_guide_weight
+                if guide_weight == 0.0:
+                    guide_weight = DEFAULT_KINO_GUIDE_WEIGHT
+                    print(
+                        f"kino_rrt_lite: --kino-guide-weight left at 0.0; "
+                        f"using automatic guide_weight={guide_weight:.2f}"
+                    )
+                guide_sample_rate = ARGS.kino_guide_sample_rate
+                print(
+                    f"kino_rrt_lite: guide_path={ARGS.kino_guide_path} guide_waypoints={len(guide_path_waypoints)} "
+                    f"guide_weight={guide_weight:.2f} guide_sample_rate={guide_sample_rate:.2f}"
+                )
+            except Exception as exc:
+                print(f"Warning: failed to load kino_rrt_lite guide path '{ARGS.kino_guide_path}': {exc}")
+                print("Warning: continuing with unguided kino_rrt_lite planning.")
         planner = KinodynamicRrtPlanner(
             world_size=self.scene_config.world_size,
             obstacles=[RectObstacle(center=obstacle.center, size=obstacle.size) for obstacle in self.scene_config.obstacles],
@@ -1449,6 +1494,9 @@ class RobotPolicyController:
             edge_resolution=ARGS.kino_edge_resolution,
             debug_every=ARGS.kino_debug_every,
             seed=ARGS.kino_seed,
+            guide_path=guide_path_waypoints,
+            guide_weight=guide_weight,
+            guide_sample_rate=guide_sample_rate,
             policy_weights=KinoPolicyWeights(
                 smoothness_weight=ARGS.kino_policy_smoothness_weight,
                 limit_weight=ARGS.kino_policy_limit_weight,

@@ -270,6 +270,31 @@ def load_saved_path(path_file: Path, *, defaults: SceneDefaults) -> SavedPathCon
     )
 
 
+def load_saved_path_for_guidance(path_file: Path, *, defaults: SceneDefaults) -> SavedPathConfig:
+    """Load a saved RRT path for soft guidance, preferring smoothed_path and falling back to raw_path."""
+    resolved_path_file = path_file.resolve()
+    payload = json.loads(resolved_path_file.read_text(encoding="utf-8"))
+
+    last_error: Exception | None = None
+    for field_name in ("smoothed_path", "raw_path"):
+        raw_waypoints = payload.get(field_name)
+        if raw_waypoints is None:
+            continue
+        try:
+            waypoints = _point_list_from_sequence(raw_waypoints, name=field_name)
+            return SavedPathConfig(
+                waypoints=waypoints,
+                path_file=resolved_path_file,
+                environment=environment_from_path_payload(payload, resolved_path_file, defaults=defaults),
+            )
+        except ValueError as exc:
+            last_error = exc
+
+    if last_error is not None:
+        raise ValueError(f"path file '{path_file}' does not contain a usable guide path: {last_error}") from last_error
+    raise ValueError(f"path file '{path_file}' does not contain smoothed_path or raw_path")
+
+
 def _warn_if_requested_environment_conflicts(
     requested_environment: EnvironmentConfig,
     path_environment: EnvironmentConfig,
