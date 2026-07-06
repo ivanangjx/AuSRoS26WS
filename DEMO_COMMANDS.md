@@ -8,7 +8,7 @@
 | 1 | Geometric RRT base success | `envs/default_room.json`, `paths/default_room_rrt.json` | RRT finds a simple geometric path and the robot can execute it in an easy setting. |
 | 2 | Geometric RRT narrow-passage challenge | `envs/narrow_passage.json`, `paths/narrow_passage_sparse_failure.json` | The same geometric planning idea becomes harder when clearance matters. |
 | 3 | Sparse follower on narrow passage | `envs/narrow_passage.json`, `paths/narrow_passage_sparse_failure.json` | Sparse waypoint execution can fail or cut corners. |
-| 4 | Pure pursuit on narrow passage | `envs/narrow_passage.json`, `paths/narrow_passage_sparse_failure.json` | The same global path can execute better with improved local tracking. |
+| 4 | Dense follower on narrow passage | `envs/narrow_passage.json`, `paths/narrow_passage_sparse_failure.json` | The same global path can execute better with improved local tracking. |
 | 5 | Planned vs executed plot | `envs/narrow_passage.json` | Plot the gap between planned path and robot trajectory. |
 | 6 | Multi-robot comparison | `envs/zigzag_corridor.json`, `paths/zigzag_corridor_rrt.json` | Executability depends on robot and learned locomotion policy. |
 | 7 | `kino_rrt_lite` basic | `envs/default_room.json`, optional `paths/default_room_rrt.json` | Command-space planning is easier to explain in a simple environment. |
@@ -23,7 +23,12 @@
 - Isaac runtime commands should be run manually by the presenter.
 - Generated execution logs and figures are demo outputs, not source artifacts.
 - Main robot is Spot unless stated otherwise.
-- Use explicit `--path-source file` when loading a saved path JSON.
+
+Default runtime settings:
+- warmup steps: 120
+- max steps: 5000
+- default follower: sparse
+- dense follower = pure-pursuit tracking
 
 ## 2. Manual intro: Isaac Sim learned policy control
 
@@ -44,7 +49,6 @@ cd /home/u7160740/Projects/AusrosWS_isaac51
 python -u ausros_planning_locomotion_demo.py \
   --robot spot \
   --mode smoke \
-  --warmup-steps 120 \
   --max-steps 600
 ```
 
@@ -53,7 +57,6 @@ cd /home/u7160740/Projects/AusrosWS_isaac51
 python -u ausros_planning_locomotion_demo.py \
   --robot anymal \
   --mode smoke \
-  --warmup-steps 120 \
   --max-steps 600
 ```
 
@@ -80,8 +83,7 @@ python rrt_2d_demo.py \
   --step-size 0.5 \
   --smooth-iters 100 \
   --inflation 0.60 \
-  --save paths/default_room_rrt.json \
-  --no-show
+  --save paths/default_room_rrt.json
 ```
 
 ### B. Narrow passage stress path
@@ -94,8 +96,7 @@ python rrt_2d_demo.py \
   --step-size 0.5 \
   --smooth-iters 100 \
   --inflation 0.25 \
-  --save paths/narrow_passage_sparse_failure.json \
-  --no-show
+  --save paths/narrow_passage_sparse_failure.json
 ```
 
 ### C. Zigzag corridor comparison path
@@ -108,11 +109,11 @@ python rrt_2d_demo.py \
   --step-size 0.35 \
   --smooth-iters 100 \
   --inflation 0.20 \
-  --save paths/zigzag_corridor_rrt.json \
-  --no-show
+  --save paths/zigzag_corridor_rrt.json
 ```
 
 Lower `--smooth-iters` if the path becomes too straight. Increase `--smooth-iters` if the path is too jagged.
+Add `--no-show` only for headless or validation runs.
 
 ## 4. Geometric RRT baseline on default_room
 
@@ -124,12 +125,9 @@ python -u ausros_planning_locomotion_demo.py \
   --robot spot \
   --mode waypoint \
   --planner rrt \
-  --follower pure_pursuit \
+  --follower dense \
   --env envs/default_room.json \
-  --path-source file \
   --path-file paths/default_room_rrt.json \
-  --warmup-steps 120 \
-  --max-steps 3000 \
   --execution-log paths/default_room_spot_execution.json
 ```
 
@@ -156,16 +154,13 @@ python -u ausros_planning_locomotion_demo.py \
   --planner rrt \
   --follower sparse \
   --env envs/narrow_passage.json \
-  --path-source file \
   --path-file paths/narrow_passage_sparse_failure.json \
-  --warmup-steps 120 \
-  --max-steps 3000 \
   --execution-log paths/narrow_passage_sparse_execution.json
 ```
 
-## 6. Geometric RRT + pure pursuit on narrow_passage
+## 6. Geometric RRT + dense follower on narrow_passage
 
-Purpose: pure pursuit uses a lookahead target along a densified path. It can improve execution without changing the global planner.
+Purpose: the dense follower uses a lookahead target along a densified path. It can improve execution without changing the global planner.
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51
@@ -173,12 +168,9 @@ python -u ausros_planning_locomotion_demo.py \
   --robot spot \
   --mode waypoint \
   --planner rrt \
-  --follower pure_pursuit \
+  --follower dense \
   --env envs/narrow_passage.json \
-  --path-source file \
   --path-file paths/narrow_passage_sparse_failure.json \
-  --warmup-steps 120 \
-  --max-steps 3000 \
   --execution-log paths/narrow_passage_pure_pursuit_execution.json
 ```
 
@@ -208,7 +200,7 @@ python plot_geometric_rrt_execution.py \
   --save figures/narrow_passage_sparse_execution.png
 ```
 
-### Narrow passage pure-pursuit plot
+### Narrow passage dense-follower plot
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51
@@ -227,7 +219,7 @@ Purpose: use the same global path and environment to show robot-dependent execut
 - ANYmal may struggle on sharp turns.
 - Spot may be more forgiving.
 
-### Spot pure pursuit
+### Spot dense follower
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51
@@ -235,12 +227,9 @@ python -u ausros_planning_locomotion_demo.py \
   --robot spot \
   --mode waypoint \
   --planner rrt \
-  --follower pure_pursuit \
+  --follower dense \
   --env envs/zigzag_corridor.json \
-  --path-source file \
   --path-file paths/zigzag_corridor_rrt.json \
-  --warmup-steps 120 \
-  --max-steps 3000 \
   --execution-log paths/zigzag_corridor_spot_pure_pursuit_execution.json
 ```
 
@@ -254,10 +243,8 @@ python -u ausros_planning_locomotion_demo.py \
   --planner rrt \
   --follower sparse \
   --env envs/zigzag_corridor.json \
-  --path-source file \
   --path-file paths/zigzag_corridor_rrt.json \
   --warmup-steps 200 \
-  --max-steps 5000 \
   --execution-log paths/zigzag_corridor_h1_sparse_execution.json
 ```
 
@@ -271,14 +258,11 @@ python -u ausros_planning_locomotion_demo.py \
   --planner rrt \
   --follower sparse \
   --env envs/zigzag_corridor.json \
-  --path-source file \
   --path-file paths/zigzag_corridor_rrt.json \
-  --warmup-steps 120 \
-  --max-steps 3000 \
   --execution-log paths/zigzag_corridor_anymal_sparse_execution.json
 ```
 
-### ANYmal pure pursuit
+### ANYmal dense follower
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51
@@ -286,12 +270,9 @@ python -u ausros_planning_locomotion_demo.py \
   --robot anymal \
   --mode waypoint \
   --planner rrt \
-  --follower pure_pursuit \
+  --follower dense \
   --env envs/zigzag_corridor.json \
-  --path-source file \
   --path-file paths/zigzag_corridor_rrt.json \
-  --warmup-steps 120 \
-  --max-steps 3000 \
   --execution-log paths/zigzag_corridor_anymal_pure_pursuit_execution.json
 ```
 
@@ -345,9 +326,7 @@ python -u ausros_planning_locomotion_demo.py \
   --robot spot \
   --mode waypoint \
   --planner kino_rrt_lite \
-  --env envs/default_room.json \
-  --warmup-steps 120 \
-  --max-steps 3000
+  --env envs/default_room.json
 ```
 
 ### Spot guided by geometric RRT
@@ -361,9 +340,7 @@ python -u ausros_planning_locomotion_demo.py \
   --env envs/default_room.json \
   --kino-guide-path paths/default_room_rrt.json \
   --kino-guide-weight 4.0 \
-  --kino-guide-sample-rate 0.35 \
-  --warmup-steps 120 \
-  --max-steps 3000
+  --kino-guide-sample-rate 0.35
 ```
 
 ### Optional Spot `simple3` teaching mode
@@ -378,9 +355,7 @@ python -u ausros_planning_locomotion_demo.py \
   --planner kino_rrt_lite \
   --env envs/default_room.json \
   --kino-action-set simple3 \
-  --kino-action-samples 0 \
-  --warmup-steps 120 \
-  --max-steps 3000
+  --kino-action-samples 0
 ```
 
 ### Optional: calibrate the lite rollout model
@@ -404,9 +379,7 @@ python -u ausros_planning_locomotion_demo.py \
   --mode waypoint \
   --planner kino_rrt_lite \
   --env envs/default_room.json \
-  --kino-model-calibration configs/spot_kino_calibration.json \
-  --warmup-steps 120 \
-  --max-steps 3000
+  --kino-model-calibration configs/spot_kino_calibration.json
 ```
 
 ## 10. Kinodynamic RRT-lite stress on zigzag_corridor
@@ -422,9 +395,7 @@ python -u ausros_planning_locomotion_demo.py \
   --env envs/zigzag_corridor.json \
   --kino-guide-path paths/zigzag_corridor_rrt.json \
   --kino-guide-weight 4.0 \
-  --kino-guide-sample-rate 0.35 \
-  --warmup-steps 120 \
-  --max-steps 3000
+  --kino-guide-sample-rate 0.35
 ```
 
 ## 11. Plot kino-RRT planned vs executed
@@ -452,9 +423,7 @@ python -u ausros_planning_locomotion_demo.py \
   --robot spot \
   --mode waypoint \
   --planner kino_rrt_policy \
-  --env envs/default_room.json \
-  --warmup-steps 120 \
-  --max-steps 3000
+  --env envs/default_room.json
 ```
 
 ## 13. MCTS / online replanning on default_room
@@ -470,9 +439,7 @@ python -u ausros_planning_locomotion_demo.py \
   --mode waypoint \
   --planner mcts \
   --mcts-rollout-model kinematic \
-  --env envs/default_room.json \
-  --warmup-steps 120 \
-  --max-steps 3000
+  --env envs/default_room.json
 ```
 
 ### Path-guided MCTS
@@ -485,9 +452,7 @@ python -u ausros_planning_locomotion_demo.py \
   --planner mcts \
   --mcts-rollout-model kinematic \
   --env envs/default_room.json \
-  --mcts-guide-path paths/default_room_rrt.json \
-  --warmup-steps 120 \
-  --max-steps 3000
+  --mcts-guide-path paths/default_room_rrt.json
 ```
 
 To show a changed obstacle layout without live dynamic obstacle tracking, copy or edit an environment JSON and rerun. Do not claim live dynamic obstacle avoidance unless runtime obstacle updates are wired into the planner.
@@ -502,9 +467,7 @@ python -u ausros_planning_locomotion_demo.py \
   --planner mcts \
   --mcts-rollout-model kinematic \
   --env envs/narrow_passage.json \
-  --mcts-guide-path paths/narrow_passage_sparse_failure.json \
-  --warmup-steps 120 \
-  --max-steps 3000
+  --mcts-guide-path paths/narrow_passage_sparse_failure.json
 ```
 
 ## 15. Suggested live workshop order
@@ -514,8 +477,8 @@ python -u ausros_planning_locomotion_demo.py \
 3. Execute `default_room` RRT path successfully
 4. Generate or show `narrow_passage` RRT path
 5. Sparse follower on `narrow_passage`
-6. Pure pursuit on the same `narrow_passage` path
-7. Plot sparse vs pure-pursuit execution
+6. Dense follower on the same `narrow_passage` path
+7. Plot sparse vs dense execution
 8. Multi-robot zigzag comparison
 9. `kino_rrt_lite` on `default_room`
 10. Guided `kino_rrt_lite` on `default_room`
@@ -532,7 +495,7 @@ python -u ausros_planning_locomotion_demo.py \
 - Why then show `zigzag_corridor`? It stresses turning and makes command-space search and robot tracking limits visible.
 - Can MCTS handle moving obstacles? Only if the planner receives updated obstacle states. In this demo, use modified layouts and reruns unless dynamic obstacle updates are implemented.
 - Why does environment choice matter? `default_room` explains mechanics, `narrow_passage` stresses clearance and tracking, and `zigzag_corridor` stresses turning and robot-dependent executability.
-- Why can sparse look closer to the path than pure pursuit? Sparse directly chases waypoints and may visually follow straight chords, but can still cut corners or be less robust. Pure pursuit tracks a lookahead target and may round corners.
+- Why can sparse look closer to the path than the dense follower? Sparse directly chases waypoints and may visually follow straight chords, but can still cut corners or be less robust. The dense follower uses pure-pursuit tracking, so it may round corners while staying more stable.
 - Why can `kino_rrt_lite` be worse than geometric RRT? It solves a harder search problem in pose and command space and depends on an approximate rollout model.
 - Why does `kino_rrt_lite` collide if it plans commands? The analytic SE(2) rollout model can differ from the learned locomotion policy execution.
 - Why does MCTS help? It replans online from the observed robot state instead of trusting one long open-loop plan.

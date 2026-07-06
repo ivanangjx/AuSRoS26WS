@@ -21,9 +21,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="2D RRT demo for the AusROS workshop scene.")
     parser.add_argument("--env", type=Path, default=DEFAULT_ENV_PATH, help="Environment JSON describing the room and obstacles.")
     parser.add_argument("--seed", type=int, default=7, help="Deterministic random seed.")
-    parser.add_argument("--show", dest="show", action="store_true", help="Show the matplotlib figure.")
-    parser.add_argument("--no-show", dest="show", action="store_false", help="Do not show the matplotlib figure.")
-    parser.set_defaults(show=False)
+    parser.add_argument("--show", dest="show", action="store_true", help="Show the matplotlib figure (default).")
+    parser.add_argument("--no-show", dest="show", action="store_false", help="Skip showing the matplotlib figure for headless or validation runs.")
+    parser.set_defaults(show=True)
     parser.add_argument("--save", type=Path, default=DEFAULT_SAVE_PATH, help="Output JSON path.")
     parser.add_argument(
         "--inflation",

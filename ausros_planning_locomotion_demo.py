@@ -111,6 +111,7 @@ DEFAULT_KINO_POLICY_SMOOTHNESS_WEIGHT = 1.0
 DEFAULT_KINO_POLICY_LIMIT_WEIGHT = 0.5
 DEFAULT_KINO_POLICY_LATERAL_WEIGHT = 0.5
 DEFAULT_KINO_POLICY_YAWRATE_WEIGHT = 0.3
+FOLLOWER_ALIAS_MAP = {"dense": "pure_pursuit"}
 MCTS_NUM_ROLLOUTS = 200
 MCTS_HORIZON_STEPS = 12
 MCTS_ROLLOUT_DT = 0.25
@@ -128,10 +129,10 @@ PPO_RESTORE_WARN_PLANAR_M = 0.05
 PPO_RESTORE_WARN_YAW_RAD = 0.20
 
 PHYSICS_DT = 1.0 / 500.0
-DEFAULT_MAX_STEPS = 3000
+DEFAULT_MAX_STEPS = 5000
 
 SETTLING_DURATION_S = 2.5
-DEFAULT_WARMUP_STEPS = 200
+DEFAULT_WARMUP_STEPS = 120
 SMOKE_FORWARD_COMMAND = (0.25, 0.0, 0.0)
 SMOKE_FORWARD_DURATION_S = 2.0
 FOLLOWING_RAMP_DURATION_S = 1.2
@@ -204,7 +205,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--path-source",
         choices=("hardcoded", "file"),
         default="file",
-        help="Path source for RRT/sparse/pure-pursuit path following; MCTS prefers `--env` unless using legacy path fallback.",
+        help="Path source for workshop path following; defaults to `file`, so `--path-file` normally works without spelling this out. MCTS prefers `--env` unless using legacy path fallback.",
     )
     parser.add_argument(
         "--path-file",
@@ -220,9 +221,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--follower",
-        choices=("sparse", "pure_pursuit"),
+        choices=("sparse", "dense", "pure_pursuit"),
         default="sparse",
-        help="Choose the simple sparse waypoint baseline or the improved pure-pursuit follower for path-following modes.",
+        help="Choose the simple sparse waypoint baseline or the improved dense follower (`dense`, with legacy alias `pure_pursuit`) for path-following modes.",
     )
     parser.add_argument(
         "--lookahead-distance",
@@ -588,6 +589,7 @@ def configure_demo(args: argparse.Namespace, argv: list[str]) -> None:
     args.path_source_explicit = cli_arg_was_explicit(argv, "--path-source")
     args.path_file_explicit = cli_arg_was_explicit(argv, "--path-file")
     args.follower_explicit = cli_arg_was_explicit(argv, "--follower")
+    args.follower_requested = args.follower
     if args.spot:
         args.robot = "spot"
     elif args.h1:
@@ -596,6 +598,10 @@ def configure_demo(args: argparse.Namespace, argv: list[str]) -> None:
         aliased_planner = KINODYNAMIC_PLANNER_ALIAS_MAP[args.planner]
         print(f"{args.planner}: using backwards-compatible alias for {aliased_planner}.")
         args.planner = aliased_planner
+    if args.follower in FOLLOWER_ALIAS_MAP:
+        aliased_follower = FOLLOWER_ALIAS_MAP[args.follower]
+        print(f"{args.follower}: using participant-facing alias for {aliased_follower}.")
+        args.follower = aliased_follower
 
     if args.warmup_steps < 0:
         raise SystemExit("--warmup-steps must be greater than or equal to 0.")
@@ -639,7 +645,7 @@ def configure_demo(args: argparse.Namespace, argv: list[str]) -> None:
         )
         if args.follower_explicit:
             print(
-                f"mcts: --follower {args.follower} is ignored for command generation; "
+                f"mcts: --follower {args.follower_requested} is ignored for command generation; "
                 "MCTS plans velocity commands online."
             )
         if (
@@ -665,7 +671,7 @@ def configure_demo(args: argparse.Namespace, argv: list[str]) -> None:
         )
         if args.follower_explicit:
             print(
-                f"{args.planner}: --follower {args.follower} is ignored for command generation; "
+                f"{args.planner}: --follower {args.follower_requested} is ignored for command generation; "
                 "kinodynamic RRT planners directly execute command plans and bypass follower command generation."
             )
         if args.path_source_explicit or args.path_file_explicit:
@@ -752,7 +758,7 @@ def print_run_configuration(args: argparse.Namespace, scene_config: SceneConfig)
     else:
         print("Kinematic MCTS rollout rendering: disabled")
     print(f"PPO rollout rendering: {'enabled' if args.ppo_render_rollouts else 'disabled'}")
-    print(f"follower: {args.follower}")
+    print(f"follower: {args.follower_requested}")
     print(f"replanning_enabled: {args.enable_replanning}")
     print(f"dynamic_obstacles: {args.dynamic_obstacles}")
     if args.planner == "mcts":
