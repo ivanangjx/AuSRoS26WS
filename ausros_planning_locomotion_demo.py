@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import json
 import math
 from enum import Enum
 from pathlib import Path
@@ -100,6 +101,7 @@ DEFAULT_KINO_EDGE_RESOLUTION_M = 0.1
 DEFAULT_KINO_DEBUG_EVERY = 200
 DEFAULT_KINO_SEED = 7
 DEFAULT_KINO_SAVE_PLAN = PROJECT_ROOT / "paths" / "latest_kino_rrt_plan.json"
+DEFAULT_EXECUTION_LOG = PROJECT_ROOT / "paths" / "latest_execution_log.json"
 DEFAULT_KINO_GUIDE_WEIGHT = 4.0
 DEFAULT_KINO_GUIDE_SAMPLE_RATE = 0.35
 DEFAULT_KINO_POLICY_SMOOTHNESS_WEIGHT = 1.0
@@ -237,6 +239,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=DEFAULT_MAX_STEPS,
         help="Maximum number of post-warmup control-loop simulation steps.",
+    )
+    parser.add_argument(
+        "--execution-log",
+        type=str,
+        default=str(DEFAULT_EXECUTION_LOG),
+        help="JSON file for geometric RRT planned-vs-executed trajectory diagnostics.",
     )
     parser.add_argument("--max-vx", type=positive_float, default=None, help="Maximum forward velocity command in m/s.")
     parser.add_argument("--max-vy", type=nonnegative_float, default=None, help="Maximum lateral velocity command in m/s.")
@@ -1218,6 +1226,7 @@ class RobotPolicyController:
         self.kino_stop_reason: str | None = None
         self.kino_plan_saved_to: str | None = None
         self.kino_executed_trajectory: list[dict[str, object]] = []
+        self.rrt_executed_trajectory: list[dict[str, object]] = []
         self.mcts_planner = None
         self.mcts_rollout_model = ARGS.mcts_rollout_model
         self.ppo_rollout_planner = None
@@ -1619,6 +1628,64 @@ class RobotPolicyController:
             goal=self.scene_config.goal_xy,
             executed_trajectory=self.kino_executed_trajectory,
         )
+
+    def _record_rrt_execution_sample(
+        self,
+        *,
+        control_step: int,
+        robot_x: float,
+        robot_y: float,
+        robot_z: float,
+        robot_yaw: float,
+        goal_distance: float,
+        waypoint_index: int | None = None,
+        path_index: int | None = None,
+    ) -> None:
+        self.rrt_executed_trajectory.append(
+            {
+                "control_step": control_step,
+                "x": float(robot_x),
+                "y": float(robot_y),
+                "z": float(robot_z),
+                "yaw": float(robot_yaw),
+                "waypoint_index": waypoint_index,
+                "path_index": path_index,
+                "distance_to_goal": float(goal_distance),
+            }
+        )
+
+    def _save_rrt_execution_log(self, exit_reason: str) -> None:
+        if self.planner_mode != "rrt" or self.mode != "waypoint" or not ARGS.execution_log:
+            return
+        final_x, final_y, final_z, final_yaw = self._get_base_pose()
+        final_distance_to_goal = math.hypot(self.scene_config.goal_xy[0] - final_x, self.scene_config.goal_xy[1] - final_y)
+        start_pose = self.planning_start_pose
+        payload = {
+            "planner": self.planner_mode,
+            "follower": self.follower,
+            "robot": self.robot_name,
+            "path_source": self.scene_config.path_source,
+            "path_file": str(self.scene_config.loaded_path_file) if self.scene_config.loaded_path_file is not None else None,
+            "environment_name": self.scene_config.environment_name,
+            "environment_path": self.scene_config.environment_path,
+            "planned_path": [list(waypoint) for waypoint in self.active_waypoints],
+            "dense_path": [list(waypoint) for waypoint in self.dense_waypoints],
+            "executed_trajectory": self.rrt_executed_trajectory,
+            "start": {
+                "x": float(start_pose.x) if start_pose is not None else float(self.scene_config.start_xy[0]),
+                "y": float(start_pose.y) if start_pose is not None else float(self.scene_config.start_xy[1]),
+                "z": float(start_pose.z) if start_pose is not None else float(final_z),
+                "yaw": float(start_pose.yaw) if start_pose is not None else float(final_yaw),
+            },
+            "goal": {"x": float(self.scene_config.goal_xy[0]), "y": float(self.scene_config.goal_xy[1])},
+            "success": self.phase == Phase.GOAL_REACHED,
+            "reason": exit_reason,
+            "final_distance_to_goal": float(final_distance_to_goal),
+        }
+        destination = Path(ARGS.execution_log)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"rrt_execution_log: saved={destination}")
 
     def _build_mcts_command_planner(self) -> CommandMCTSPlanner:
         actions = self._planner_actions()
@@ -2065,6 +2132,7 @@ class RobotPolicyController:
                 self.kino_stop_reason = None
                 self.kino_plan_saved_to = None
                 self.kino_executed_trajectory = []
+                self.rrt_executed_trajectory = []
                 print("DEBUG: initializing policy: done")
                 print(f"{self.robot_name} initialized with the official policy lifecycle.")
                 return
@@ -2240,6 +2308,15 @@ class RobotPolicyController:
                     path_index = follower_result.path_index
                     lookahead_xy = follower_result.lookahead_xy
                     cross_track_error = follower_result.cross_track_error
+                    self._record_rrt_execution_sample(
+                        control_step=self.physics_step_count + 1,
+                        robot_x=robot_x,
+                        robot_y=robot_y,
+                        robot_z=robot_z,
+                        robot_yaw=robot_yaw,
+                        goal_distance=goal_distance,
+                        path_index=path_index,
+                    )
                 else:
                     follower_result = self._compute_sparse_command(dt)
                     deviation_m = follower_result.deviation_m
@@ -2255,6 +2332,15 @@ class RobotPolicyController:
                     vy = follower_result.vy
                     yaw_rate = follower_result.yaw_rate
                     waypoint_index = follower_result.waypoint_index
+                    self._record_rrt_execution_sample(
+                        control_step=self.physics_step_count + 1,
+                        robot_x=robot_x,
+                        robot_y=robot_y,
+                        robot_z=robot_z,
+                        robot_yaw=robot_yaw,
+                        goal_distance=goal_distance,
+                        waypoint_index=waypoint_index,
+                    )
 
                 # Workshop idea: planners and followers only provide high-level motion
                 # guidance as [vx, vy, yaw_rate]. The learned policy turns that into
@@ -2382,6 +2468,8 @@ class RobotPolicyController:
 
         if is_kinodynamic_planner(self.planner_mode):
             self._save_kino_execution_trace()
+        if self.planner_mode == "rrt" and self.mode == "waypoint":
+            self._save_rrt_execution_log(exit_reason)
         print(f"DEBUG: exiting control loop reason={exit_reason}")
         if self.phase == Phase.GOAL_REACHED and self.mode == "waypoint":
             print("Reached the final waypoint and stopped in the goal region.")
