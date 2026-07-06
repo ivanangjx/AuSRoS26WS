@@ -40,6 +40,32 @@ class KinoPolicyWeights:
 
 
 @dataclass(frozen=True)
+class KinoCommandCalibration:
+    model: str = "scaled_command_v1"
+    vx_scale: float = 1.0
+    vy_scale: float = 1.0
+    yaw_rate_scale: float = 1.0
+
+    def apply(self, command: Command) -> Command:
+        return (
+            self.vx_scale * command[0],
+            self.vy_scale * command[1],
+            self.yaw_rate_scale * command[2],
+        )
+
+    def to_metadata(self, *, path: str | None = None) -> dict[str, object]:
+        metadata: dict[str, object] = {
+            "model": self.model,
+            "vx_scale": self.vx_scale,
+            "vy_scale": self.vy_scale,
+            "yaw_rate_scale": self.yaw_rate_scale,
+        }
+        if path:
+            metadata["path"] = path
+        return metadata
+
+
+@dataclass(frozen=True)
 class KinoPlannerParameters:
     max_iters: int
     step_duration: float
@@ -104,6 +130,7 @@ def build_kinodynamic_action_primitives(
     max_vy: float,
     max_yaw_rate: float,
     supports_lateral_velocity: bool,
+    action_set: str = "default",
     sanitize_command: Callable[[float, float, float], Command] | None = None,
 ) -> tuple[Command, ...]:
     """Build a compact, workshop-friendly command library."""
@@ -117,26 +144,35 @@ def build_kinodynamic_action_primitives(
             clamp(yaw_rate, -max_yaw_rate, max_yaw_rate),
         )
 
-    lateral_scale = 0.60 if supports_lateral_velocity and max_vy > 0.0 else 0.0
-    raw_actions = (
-        (max_vx, 0.0, 0.0),
-        (0.55 * max_vx, 0.0, 0.0),
-        (0.70 * max_vx, 0.0, 0.60 * max_yaw_rate),
-        (0.70 * max_vx, 0.0, -0.60 * max_yaw_rate),
-        (0.35 * max_vx, 0.0, max_yaw_rate),
-        (0.35 * max_vx, 0.0, -max_yaw_rate),
-        (0.0, 0.0, max_yaw_rate),
-        (0.0, 0.0, -max_yaw_rate),
-        (0.20 * max_vx, 0.0, 0.0),
-        (0.0, 0.0, 0.0),
-    )
-    if lateral_scale > 0.0:
-        raw_actions += (
-            (0.60 * max_vx, lateral_scale * max_vy, 0.0),
-            (0.60 * max_vx, -lateral_scale * max_vy, 0.0),
-            (0.50 * max_vx, lateral_scale * max_vy, 0.40 * max_yaw_rate),
-            (0.50 * max_vx, -lateral_scale * max_vy, -0.40 * max_yaw_rate),
+    if action_set == "simple3":
+        raw_actions = (
+            (max_vx, 0.0, 0.0),
+            (0.0, 0.0, max_yaw_rate),
+            (0.0, 0.0, -max_yaw_rate),
         )
+    elif action_set == "default":
+        lateral_scale = 0.60 if supports_lateral_velocity and max_vy > 0.0 else 0.0
+        raw_actions = (
+            (max_vx, 0.0, 0.0),
+            (0.55 * max_vx, 0.0, 0.0),
+            (0.70 * max_vx, 0.0, 0.60 * max_yaw_rate),
+            (0.70 * max_vx, 0.0, -0.60 * max_yaw_rate),
+            (0.35 * max_vx, 0.0, max_yaw_rate),
+            (0.35 * max_vx, 0.0, -max_yaw_rate),
+            (0.0, 0.0, max_yaw_rate),
+            (0.0, 0.0, -max_yaw_rate),
+            (0.20 * max_vx, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+        )
+        if lateral_scale > 0.0:
+            raw_actions += (
+                (0.60 * max_vx, lateral_scale * max_vy, 0.0),
+                (0.60 * max_vx, -lateral_scale * max_vy, 0.0),
+                (0.50 * max_vx, lateral_scale * max_vy, 0.40 * max_yaw_rate),
+                (0.50 * max_vx, -lateral_scale * max_vy, -0.40 * max_yaw_rate),
+            )
+    else:
+        raise ValueError(f"Unsupported kinodynamic action set: {action_set}")
 
     unique_actions: list[Command] = []
     seen: set[Command] = set()
@@ -160,6 +196,9 @@ def save_kinodynamic_plan(
     start: KinoState,
     goal: Point2D,
     executed_trajectory: list[dict[str, object]] | None = None,
+    robot_name: str | None = None,
+    calibration: KinoCommandCalibration | None = None,
+    calibration_path: str | None = None,
 ) -> None:
     payload = {
         "planner": planner_name,
@@ -183,11 +222,42 @@ def save_kinodynamic_plan(
             for node in result.nodes
         ],
     }
+    if robot_name is not None:
+        payload["robot"] = robot_name
+    if calibration is not None:
+        payload["calibration"] = calibration.to_metadata(path=calibration_path)
     if executed_trajectory is not None:
         payload["executed_trajectory"] = executed_trajectory
     destination = Path(save_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def load_kino_command_calibration(path: Path | str) -> KinoCommandCalibration:
+    calibration_path = Path(path)
+    payload = json.loads(calibration_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"Calibration file '{calibration_path}' must contain a JSON object")
+    model = str(payload.get("model", "scaled_command_v1"))
+    if model != "scaled_command_v1":
+        raise ValueError(
+            f"Calibration file '{calibration_path}' uses unsupported model '{model}'; expected 'scaled_command_v1'"
+        )
+
+    def read_scale(name: str) -> float:
+        if name not in payload:
+            raise ValueError(f"Calibration file '{calibration_path}' is missing '{name}'")
+        value = float(payload[name])
+        if not math.isfinite(value):
+            raise ValueError(f"Calibration file '{calibration_path}' has non-finite '{name}'={payload[name]!r}")
+        return value
+
+    return KinoCommandCalibration(
+        model=model,
+        vx_scale=read_scale("vx_scale"),
+        vy_scale=read_scale("vy_scale"),
+        yaw_rate_scale=read_scale("yaw_rate_scale"),
+    )
 
 
 class KinodynamicRrtPlanner:
@@ -217,6 +287,7 @@ class KinodynamicRrtPlanner:
         guide_sample_rate: float = 0.0,
         policy_weights: KinoPolicyWeights | None = None,
         policy_rollout_scorer: PolicyRolloutScorer | None = None,
+        calibration: KinoCommandCalibration | None = None,
     ) -> None:
         if mode not in {"lite", "policy"}:
             raise ValueError(f"Unsupported kinodynamic RRT mode: {mode}")
@@ -241,6 +312,7 @@ class KinodynamicRrtPlanner:
         self.guide_sample_rate = clamp(guide_sample_rate, 0.0, 1.0) if len(self.guide_path) >= 2 else 0.0
         self.policy_weights = policy_weights or KinoPolicyWeights()
         self.policy_rollout_scorer = policy_rollout_scorer
+        self.command_calibration = calibration if mode == "lite" and calibration is not None else KinoCommandCalibration()
         self.inflated_obstacles = inflate_obstacles(
             self.original_obstacles,
             self.obstacle_inflation * 0.5,
@@ -379,14 +451,15 @@ class KinodynamicRrtPlanner:
         trajectory = [start_state]
         state = start_state
         elapsed_s = 0.0
+        effective_command = self.command_calibration.apply(command)
         while elapsed_s < self.step_duration - 1e-9:
             step_dt = min(self.dt, self.step_duration - elapsed_s)
-            world_vx = command[0] * math.cos(state.yaw) - command[1] * math.sin(state.yaw)
-            world_vy = command[0] * math.sin(state.yaw) + command[1] * math.cos(state.yaw)
+            world_vx = effective_command[0] * math.cos(state.yaw) - effective_command[1] * math.sin(state.yaw)
+            world_vy = effective_command[0] * math.sin(state.yaw) + effective_command[1] * math.cos(state.yaw)
             state = KinoState(
                 x=state.x + world_vx * step_dt,
                 y=state.y + world_vy * step_dt,
-                yaw=wrap_to_pi(state.yaw + command[2] * step_dt),
+                yaw=wrap_to_pi(state.yaw + effective_command[2] * step_dt),
             )
             trajectory.append(state)
             elapsed_s += step_dt

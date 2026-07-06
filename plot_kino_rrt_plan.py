@@ -133,6 +133,11 @@ def main(argv: list[str] | None = None) -> int:
     parameters = payload.get("parameters")
     if isinstance(parameters, dict) and "obstacle_inflation" in parameters:
         inflated_obstacles = inflate_obstacles(world_obstacles, float(parameters["obstacle_inflation"]) * 0.5)
+    step_duration = 0.6
+    if isinstance(parameters, dict) and "step_duration" in parameters:
+        step_duration = float(parameters["step_duration"])
+    elif "step_duration" in payload:
+        step_duration = float(payload["step_duration"])
 
     fig, ax = plt.subplots(figsize=(8.5, 8.5))
     ax.set_title(f"{payload.get('planner', 'kino_rrt')} planned vs executed trajectory")
@@ -158,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
 
     planned_x, planned_y = extract_xy_series(states)
     ax.plot(planned_x, planned_y, color="#2563eb", linewidth=2.4, label="planned kino path")
-    plot_command_arrows(ax, states, commands_list, float(payload.get("step_duration", 0.6)))
+    plot_command_arrows(ax, states, commands_list, step_duration)
 
     if executed_list:
         executed_x, executed_y = extract_xy_series(executed_list)

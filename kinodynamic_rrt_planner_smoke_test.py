@@ -149,6 +149,20 @@ def main() -> int:
     for action in h1_actions:
         assert action[1] == 0.0, f"H1 lateral velocity must remain clamped to 0.0, got {action!r}"
     print(f"h1 smoke: action_primitives={len(h1_actions)} lateral_ok=True")
+
+    simple3_actions = build_kinodynamic_action_primitives(
+        max_vx=spot_limits[0],
+        max_vy=spot_limits[1],
+        max_yaw_rate=spot_limits[2],
+        supports_lateral_velocity=True,
+        action_set="simple3",
+    )
+    assert simple3_actions == (
+        (spot_limits[0], 0.0, 0.0),
+        (0.0, 0.0, spot_limits[2]),
+        (0.0, 0.0, -spot_limits[2]),
+    ), f"Unexpected simple3 action set: {simple3_actions!r}"
+    print(f"simple3 smoke: action_primitives={len(simple3_actions)} values={simple3_actions}")
     return 0
 
 

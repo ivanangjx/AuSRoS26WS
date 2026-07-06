@@ -21,11 +21,13 @@ from followers.pure_pursuit import (
 )
 from followers.sparse import SparseFollowerConfig, SparseFollowerResult, compute_sparse_command
 from kinodynamic_rrt_planner import (
+    KinoCommandCalibration,
     KinoPolicyWeights,
     KinoRrtResult,
     KinoState,
     KinodynamicRrtPlanner,
     build_kinodynamic_action_primitives,
+    load_kino_command_calibration,
     save_kinodynamic_plan,
 )
 from mcts_command_planner import (
@@ -104,6 +106,7 @@ DEFAULT_KINO_SAVE_PLAN = PROJECT_ROOT / "paths" / "latest_kino_rrt_plan.json"
 DEFAULT_EXECUTION_LOG = PROJECT_ROOT / "paths" / "latest_execution_log.json"
 DEFAULT_KINO_GUIDE_WEIGHT = 4.0
 DEFAULT_KINO_GUIDE_SAMPLE_RATE = 0.35
+DEFAULT_KINO_ACTION_SET = "default"
 DEFAULT_KINO_POLICY_SMOOTHNESS_WEIGHT = 1.0
 DEFAULT_KINO_POLICY_LIMIT_WEIGHT = 0.5
 DEFAULT_KINO_POLICY_LATERAL_WEIGHT = 0.5
@@ -265,6 +268,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--kino-dt", type=positive_float, default=DEFAULT_KINO_DT_S, help="Analytic kinodynamic rollout timestep in seconds.")
     parser.add_argument("--kino-goal-radius", type=positive_float, default=DEFAULT_KINO_GOAL_RADIUS_M, help="Goal radius for kinodynamic RRT success.")
     parser.add_argument("--kino-goal-bias", type=float, default=DEFAULT_KINO_GOAL_BIAS, help="Goal sampling bias for kinodynamic RRT in [0, 1].")
+    parser.add_argument(
+        "--kino-model-calibration",
+        type=Path,
+        default=None,
+        help="Optional scaled-command calibration JSON applied only to kino_rrt_lite analytic rollouts.",
+    )
+    parser.add_argument(
+        "--kino-action-set",
+        choices=("default", "simple3"),
+        default=DEFAULT_KINO_ACTION_SET,
+        help="Choose the kinodynamic action primitive library; simple3 is a teaching-only option for kino_rrt_lite.",
+    )
     parser.add_argument("--kino-action-samples", type=int, default=DEFAULT_KINO_ACTION_SAMPLES, help="Extra random command samples per kinodynamic RRT iteration.")
     parser.add_argument(
         "--kino-obstacle-inflation",
@@ -710,7 +725,8 @@ def print_run_configuration(args: argparse.Namespace, scene_config: SceneConfig)
         print(
             f"kino_active: max_iters={args.kino_max_iters} step_duration={args.kino_step_duration:.2f} "
             f"dt={args.kino_dt:.2f} goal_radius={args.kino_goal_radius:.2f} goal_bias={args.kino_goal_bias:.2f} "
-            f"action_samples={args.kino_action_samples} obstacle_inflation={args.kino_obstacle_inflation:.2f} "
+            f"calibration={str(args.kino_model_calibration) if args.kino_model_calibration is not None else 'none'} "
+            f"action_set={args.kino_action_set} action_samples={args.kino_action_samples} obstacle_inflation={args.kino_obstacle_inflation:.2f} "
             f"robot_radius={args.kino_robot_radius:.2f} edge_resolution={args.kino_edge_resolution:.2f} "
             f"debug_every={args.kino_debug_every} seed={args.kino_seed} save_plan={args.kino_save_plan!r}"
         )
@@ -1225,6 +1241,8 @@ class RobotPolicyController:
         self.kino_command_index = 0
         self.kino_stop_reason: str | None = None
         self.kino_plan_saved_to: str | None = None
+        self.kino_model_calibration: KinoCommandCalibration | None = None
+        self.kino_model_calibration_path: str | None = None
         self.kino_executed_trajectory: list[dict[str, object]] = []
         self.rrt_executed_trajectory: list[dict[str, object]] = []
         self.mcts_planner = None
@@ -1458,11 +1476,36 @@ class RobotPolicyController:
 
     def _build_kinodynamic_planner(self) -> KinodynamicRrtPlanner:
         mode = "policy" if self.planner_mode == "kino_rrt_policy" else "lite"
+        action_set = ARGS.kino_action_set if mode == "lite" else "default"
+        calibration: KinoCommandCalibration | None = None
+        calibration_path: str | None = None
+        if mode == "policy" and ARGS.kino_action_set != "default":
+            print(
+                f"{self.planner_mode}: ignoring --kino-action-set {ARGS.kino_action_set}; "
+                "simple3 is supported only for kino_rrt_lite."
+            )
+        if ARGS.kino_model_calibration is not None:
+            if mode == "lite":
+                calibration = load_kino_command_calibration(ARGS.kino_model_calibration)
+                calibration_path = str(ARGS.kino_model_calibration)
+                print(
+                    f"kino_rrt_lite: loaded calibration {calibration_path} "
+                    f"(vx_scale={calibration.vx_scale:.3f}, vy_scale={calibration.vy_scale:.3f}, "
+                    f"yaw_rate_scale={calibration.yaw_rate_scale:.3f})"
+                )
+            else:
+                print(
+                    f"{self.planner_mode}: ignoring --kino-model-calibration {ARGS.kino_model_calibration}; "
+                    "calibration currently applies only to kino_rrt_lite."
+                )
+        self.kino_model_calibration = calibration
+        self.kino_model_calibration_path = calibration_path
         actions = build_kinodynamic_action_primitives(
             max_vx=self.max_vx,
             max_vy=self.max_vy,
             max_yaw_rate=self.max_yaw_rate,
             supports_lateral_velocity=self.supports_lateral_velocity,
+            action_set=action_set,
             sanitize_command=self._sanitize_command,
         )
         guide_path_waypoints: tuple[tuple[float, float], ...] = tuple()
@@ -1514,10 +1557,12 @@ class RobotPolicyController:
                 yawrate_weight=ARGS.kino_policy_yawrate_weight,
             ),
             policy_rollout_scorer=None,
+            calibration=calibration,
         )
         print(
-            f"{self.planner_mode}: action_primitives={len(actions)} step_duration={ARGS.kino_step_duration:.2f} "
-            f"dt={ARGS.kino_dt:.2f} goal_radius={ARGS.kino_goal_radius:.2f}"
+            f"{self.planner_mode}: action_set={action_set} action_primitives={len(actions)} "
+            f"step_duration={ARGS.kino_step_duration:.2f} dt={ARGS.kino_dt:.2f} "
+            f"goal_radius={ARGS.kino_goal_radius:.2f}"
         )
         return planner
 
@@ -1555,6 +1600,9 @@ class RobotPolicyController:
                 environment_path=self.scene_config.environment_path,
                 start=start_state,
                 goal=goal_xy,
+                robot_name=self.robot_name,
+                calibration=self.kino_model_calibration,
+                calibration_path=self.kino_model_calibration_path,
             )
             self.kino_plan_saved_to = ARGS.kino_save_plan
             print(f"{self.planner_mode}: saved_plan={self.kino_plan_saved_to}")
@@ -1627,6 +1675,9 @@ class RobotPolicyController:
             start=plan_start,
             goal=self.scene_config.goal_xy,
             executed_trajectory=self.kino_executed_trajectory,
+            robot_name=self.robot_name,
+            calibration=self.kino_model_calibration,
+            calibration_path=self.kino_model_calibration_path,
         )
 
     def _record_rrt_execution_sample(
