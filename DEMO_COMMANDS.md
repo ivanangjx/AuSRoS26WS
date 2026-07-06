@@ -358,29 +358,7 @@ python -u ausros_planning_locomotion_demo.py \
   --kino-action-samples 0
 ```
 
-### Optional: calibrate the lite rollout model
-
-Calibration is optional. It fits a simple scale correction from observed execution, may improve prediction, does not guarantee collision-free execution, and may overfit to one robot, environment, or run.
-
-```bash
-cd /home/u7160740/Projects/AusrosWS_isaac51
-python fit_kino_calibration.py \
-  --plan paths/latest_kino_rrt_plan.json \
-  --robot spot \
-  --save configs/spot_kino_calibration.json
-```
-
-Then rerun `kino_rrt_lite` with the optional calibration file:
-
-```bash
-cd /home/u7160740/Projects/AusrosWS_isaac51
-python -u ausros_planning_locomotion_demo.py \
-  --robot spot \
-  --mode waypoint \
-  --planner kino_rrt_lite \
-  --env envs/default_room.json \
-  --kino-model-calibration configs/spot_kino_calibration.json
-```
+Optional calibration note: `kino_rrt_lite` also supports an internal scaled-command calibration workflow for developer experiments. It is intentionally omitted from the participant runbook because it is advanced, optional, and may overfit to one robot, environment, or run.
 
 ## 10. Kinodynamic RRT-lite stress on zigzag_corridor
 
@@ -499,3 +477,13 @@ python -u ausros_planning_locomotion_demo.py \
 - Why can `kino_rrt_lite` be worse than geometric RRT? It solves a harder search problem in pose and command space and depends on an approximate rollout model.
 - Why does `kino_rrt_lite` collide if it plans commands? The analytic SE(2) rollout model can differ from the learned locomotion policy execution.
 - Why does MCTS help? It replans online from the observed robot state instead of trusting one long open-loop plan.
+
+## 17. Developer appendix
+
+The participant workshop flow uses:
+- `rrt_2d_demo.py`
+- `ausros_planning_locomotion_demo.py`
+- `plot_geometric_rrt_execution.py`
+- `plot_kino_rrt_plan.py`
+
+Developer-only helper tooling such as calibration utilities, smoke tests, and Isaac compatibility helpers is intentionally not part of the participant command list.

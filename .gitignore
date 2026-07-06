@@ -8,7 +8,9 @@ __pycache__/
 
 # Generated runtime plans/logs
 paths/latest_kino_rrt_plan.json
+paths/latest_execution_log.json
 figures/
+configs/*_calibration.json
 
 # Generated execution logs
 paths/*_execution.json

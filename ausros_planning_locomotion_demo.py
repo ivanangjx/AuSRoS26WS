@@ -787,11 +787,8 @@ def initialize_isaac_app(args: argparse.Namespace) -> None:
 
     from isaac51_compat import create_simulation_app, enable_extension
 
-    print("DEBUG: creating SimulationApp")
     SIMULATION_APP = create_simulation_app(headless=args.headless)
-    print("DEBUG: SimulationApp created")
 
-    print("DEBUG: importing Isaac modules")
     from isaacsim.core.api import World as loaded_world
     import isaacsim.core.utils.prims as loaded_prims_utils
     import isaacsim.core.utils.stage as loaded_stage_utils
@@ -817,7 +814,6 @@ def initialize_isaac_app(args: argparse.Namespace) -> None:
     UsdPhysics = loaded_usd_physics
     UsdShade = loaded_usd_shade
 
-    print("DEBUG: enabling robot policy extension")
     enable_extension("isaacsim.robot.policy.examples")
     advance_simulation_app(2)
     import torch as loaded_torch
@@ -902,67 +898,44 @@ class WorkshopWorld:
 
     def _prepare_stage_for_workshop(self):
         if ARGS.headless:
-            print("DEBUG: stage/environment pre-world step 1: clear current stage for headless setup")
             stage_utils.clear_stage()
-            print("DEBUG: stage/environment pre-world step 1b: get current stage")
             stage = stage_utils.get_current_stage()
         else:
-            print("DEBUG: stage/environment pre-world step 1: create new stage for GUI setup")
             stage_utils.create_new_stage()
-            print("DEBUG: stage/environment pre-world step 1b: get current stage")
             stage = stage_utils.get_current_stage()
 
-        print(f"DEBUG: stage type: {type(stage)}")
         if stage is None or isinstance(stage, bool):
-            print("DEBUG: exiting before World creation reason=stage preparation returned None")
             raise RuntimeError(f"Failed to obtain valid USD stage after stage setup: {stage!r}")
         return stage
 
     def build(self, *, add_path_visuals: bool, show_dense_path_markers: bool) -> None:
-        print("DEBUG: creating stage/environment: begin")
         try:
             stage = self._prepare_stage_for_workshop()
-            print("DEBUG: stage/environment pre-world step 2: configure stage metadata")
             UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
             UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-            print("DEBUG: stage/environment pre-world step 3: define /World prim")
             stage.SetDefaultPrim(prims_utils.define_prim("/World", "Xform"))
-            print("DEBUG: stage/environment pre-world step 4: define physics scene")
             UsdPhysics.Scene.Define(stage, "/World/PhysicsScene")
-            print("DEBUG: stage/environment pre-world step 5: create lighting")
             self._create_light(stage)
 
-            print("DEBUG: stage/environment pre-world step 6: resolve assets root")
             assets_root_path = get_assets_root_path()
             if assets_root_path is None:
-                print("DEBUG: exiting before World creation reason=missing_assets_root")
                 raise RuntimeError("Could not find Isaac Sim assets folder.")
 
-            print("DEBUG: stage/environment pre-world step 7: add ground reference")
             stage_utils.add_reference_to_stage(
                 usd_path=assets_root_path + "/Isaac/Environments/Grid/default_environment.usd",
                 prim_path="/World/ground",
             )
 
-            print("DEBUG: stage/environment pre-world step 8: apply ground material")
             self._apply_ground_material(static_friction=1.0, dynamic_friction=1.0, restitution=0.0)
-            print("DEBUG: stage/environment pre-world step 9: create floor visuals")
             self._create_visual_floor(stage)
-            print("DEBUG: stage/environment pre-world step 10: create boundary visuals")
             self._create_visual_boundary(stage)
-            print("DEBUG: stage/environment pre-world step 11: create obstacle visuals")
             self._create_visual_obstacles(stage)
-            print("DEBUG: stage/environment pre-world step 12: create start/goal markers")
             self._create_start_goal_markers(stage)
             if add_path_visuals:
-                print("DEBUG: stage/environment pre-world step 13: create waypoint markers")
                 self._create_waypoint_markers(stage, show_dense_path_markers=show_dense_path_markers)
-            print("DEBUG: creating stage/environment: done")
-        except SystemExit as exc:
-            print(f"DEBUG: exiting before World creation reason=SystemExit during stage/environment build code={exc.code!r}")
+        except SystemExit:
             raise
         except Exception:
-            print("DEBUG: exiting before World creation reason=exception during stage/environment build")
             raise
 
     def _create_light(self, stage) -> None:
@@ -1339,28 +1312,20 @@ class RobotPolicyController:
                 add_path_visuals=self.planner_mode == "rrt",
                 show_dense_path_markers=self.planner_mode == "rrt" and self.follower == "pure_pursuit",
             )
-        except SystemExit as exc:
-            print(f"DEBUG: exiting before World creation reason=SystemExit in setup code={exc.code!r}")
+        except SystemExit:
             raise
         except Exception:
-            print("DEBUG: exiting before World creation reason=exception in setup before World")
             raise
-        print("DEBUG: creating World: begin")
         World.clear_instance()
         self.world = World(
             stage_units_in_meters=1.0,
             physics_dt=PHYSICS_DT,
             rendering_dt=1.0 / 60.0,
         )
-        print("DEBUG: creating World: done")
-        print("DEBUG: creating robot policy: begin")
         self.policy_config = create_robot_policy(self.robot_name, start_xy=self.scene_config.start_xy)
         self.policy = self.policy_config.policy
-        print("DEBUG: creating robot policy: done")
         # Reset once so the 5.1 simulation context owns the populated stage.
-        print("DEBUG: resetting world: begin")
         self.world.reset()
-        print("DEBUG: resetting world: done")
         set_default_workshop_camera_view(self.scene_config.world_size)
         self.workshop_world.clear_mcts_rollout_visuals()
         print(
@@ -2146,7 +2111,6 @@ class RobotPolicyController:
 
             if not self.physics_ready:
                 self.physics_ready = True
-                print("DEBUG: initializing policy: begin")
                 self.policy.initialize()
                 if hasattr(self.policy, "post_reset"):
                     self.policy.post_reset()
@@ -2190,7 +2154,6 @@ class RobotPolicyController:
                 self.kino_plan_saved_to = None
                 self.kino_executed_trajectory = []
                 self.rrt_executed_trajectory = []
-                print("DEBUG: initializing policy: done")
                 print(f"{self.robot_name} initialized with the official policy lifecycle.")
                 return
 
@@ -2204,7 +2167,6 @@ class RobotPolicyController:
                 self._set_command(0.0, 0.0, 0.0)
                 self.policy.forward(dt, self.command)
                 if self.phase_elapsed_s >= SETTLING_DURATION_S:
-                    print("DEBUG: starting warmup")
                     self.phase = Phase.WARMUP
                     self.phase_elapsed_s = 0.0
                     self.following_elapsed_s = 0.0
@@ -2219,14 +2181,12 @@ class RobotPolicyController:
                 self.policy.forward(dt, self.command)
                 self.warmup_step_count += 1
                 if self.warmup_step_count >= ARGS.warmup_steps:
-                    print("DEBUG: finished warmup")
                     self._record_planning_start_pose()
                     if is_kinodynamic_planner(self.planner_mode):
                         self._plan_kinodynamic_commands()
                     self.phase = Phase.SMOKE_FORWARD if self.mode == "smoke" else Phase.WAYPOINT_FOLLOWING
                     self.phase_elapsed_s = 0.0
                     self.following_elapsed_s = 0.0
-                    print("DEBUG: entering control loop")
                 return
 
             if self.phase == Phase.SMOKE_FORWARD:
@@ -2516,18 +2476,14 @@ class RobotPolicyController:
                     exit_reason = self.physics_callback_failure_reason
                     break
                 if self.phase in (Phase.SMOKE_FORWARD, Phase.WAYPOINT_FOLLOWING):
-                    if control_steps == 0:
-                        print("DEBUG: control step 0")
                     control_steps += 1
         except Exception:
-            print("DEBUG: exiting control loop reason=error")
             raise
 
         if is_kinodynamic_planner(self.planner_mode):
             self._save_kino_execution_trace()
         if self.planner_mode == "rrt" and self.mode == "waypoint":
             self._save_rrt_execution_log(exit_reason)
-        print(f"DEBUG: exiting control loop reason={exit_reason}")
         if self.phase == Phase.GOAL_REACHED and self.mode == "waypoint":
             print("Reached the final waypoint and stopped in the goal region.")
         elif self.phase == Phase.GOAL_REACHED and self.mode == "smoke":
@@ -2551,7 +2507,6 @@ class RobotPolicyController:
 
 
 def main(argv: list[str] | None = None) -> int:
-    print("DEBUG: entering main()")
     # 1. Parse CLI arguments for the workshop demo.
     # 2. Resolve robot/profile defaults and load the geometric path inputs.
     args = parse_args(argv)
@@ -2565,7 +2520,6 @@ def main(argv: list[str] | None = None) -> int:
 
     controller = None
     try:
-        print("DEBUG: creating robot controller")
         controller = RobotPolicyController(
             mode=args.mode,
             planner_mode=args.planner,
@@ -2587,7 +2541,6 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if controller is not None:
             controller.cleanup()
-        print("DEBUG: closing SimulationApp")
         if SIMULATION_APP is not None:
             SIMULATION_APP.close()
     return 0
