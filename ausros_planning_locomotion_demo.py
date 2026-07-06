@@ -1217,6 +1217,7 @@ class RobotPolicyController:
         self.kino_command_index = 0
         self.kino_stop_reason: str | None = None
         self.kino_plan_saved_to: str | None = None
+        self.kino_executed_trajectory: list[dict[str, object]] = []
         self.mcts_planner = None
         self.mcts_rollout_model = ARGS.mcts_rollout_model
         self.ppo_rollout_planner = None
@@ -1529,6 +1530,7 @@ class RobotPolicyController:
             f"{self.planner_mode}: start=({start_state.x:.2f},{start_state.y:.2f},{start_state.yaw:.2f}) "
             f"goal=({goal_xy[0]:.2f},{goal_xy[1]:.2f})"
         )
+        self.kino_executed_trajectory = []
         self.kino_plan_result = self.kino_planner.plan(start=start_state, goal_xy=goal_xy)
         print(f"{self.planner_mode}: success={str(self.kino_plan_result.success).lower()} reason={self.kino_plan_result.reason}")
         print(
@@ -1571,6 +1573,51 @@ class RobotPolicyController:
             f"kino_rrt_exec: planner={self.planner_mode} step={control_step} "
             f"command_index={command_index}/{command_count} dist_to_goal={goal_distance:.2f} "
             f"command=({command[0]:.2f},{command[1]:.2f},{command[2]:.2f})"
+        )
+
+    def _record_kino_execution_sample(
+        self,
+        *,
+        control_step: int,
+        robot_x: float,
+        robot_y: float,
+        robot_z: float,
+        robot_yaw: float,
+        command_index: int,
+        planned_command: tuple[float, float, float],
+        goal_distance: float,
+    ) -> None:
+        self.kino_executed_trajectory.append(
+            {
+                "control_step": control_step,
+                "x": float(robot_x),
+                "y": float(robot_y),
+                "z": float(robot_z),
+                "yaw": float(robot_yaw),
+                "command_index": command_index,
+                "planned_command": [float(planned_command[0]), float(planned_command[1]), float(planned_command[2])],
+                "distance_to_goal": float(goal_distance),
+            }
+        )
+
+    def _save_kino_execution_trace(self) -> None:
+        if (
+            not ARGS.kino_save_plan
+            or self.kino_plan_saved_to is None
+            or self.kino_plan_result is None
+            or not self.kino_executed_trajectory
+        ):
+            return
+        plan_start = self.kino_plan_result.states[0] if self.kino_plan_result.states else self._current_kino_state()
+        save_kinodynamic_plan(
+            result=self.kino_plan_result,
+            save_path=self.kino_plan_saved_to,
+            planner_name=self.planner_mode,
+            environment_name=self.scene_config.environment_name,
+            environment_path=self.scene_config.environment_path,
+            start=plan_start,
+            goal=self.scene_config.goal_xy,
+            executed_trajectory=self.kino_executed_trajectory,
         )
 
     def _build_mcts_command_planner(self) -> CommandMCTSPlanner:
@@ -2017,6 +2064,7 @@ class RobotPolicyController:
                 self.kino_command_index = 0
                 self.kino_stop_reason = None
                 self.kino_plan_saved_to = None
+                self.kino_executed_trajectory = []
                 print("DEBUG: initializing policy: done")
                 print(f"{self.robot_name} initialized with the official policy lifecycle.")
                 return
@@ -2072,6 +2120,23 @@ class RobotPolicyController:
                 if is_kinodynamic_planner(self.planner_mode):
                     robot_x, robot_y, robot_z, robot_yaw = self._get_base_pose()
                     goal_distance = math.hypot(self.scene_config.goal_xy[0] - robot_x, self.scene_config.goal_xy[1] - robot_y)
+                    next_command = None
+                    if (
+                        self.kino_plan_result is not None
+                        and self.kino_plan_result.success
+                        and self.kino_command_index < len(self.kino_plan_result.commands)
+                    ):
+                        next_command = self.kino_plan_result.commands[self.kino_command_index]
+                        self._record_kino_execution_sample(
+                            control_step=self.physics_step_count + 1,
+                            robot_x=robot_x,
+                            robot_y=robot_y,
+                            robot_z=robot_z,
+                            robot_yaw=robot_yaw,
+                            command_index=self.kino_command_index,
+                            planned_command=next_command,
+                            goal_distance=goal_distance,
+                        )
                     if goal_distance < self.scene_config.goal_radius:
                         self.phase = Phase.GOAL_REACHED
                         self._set_command(0.0, 0.0, 0.0)
@@ -2093,7 +2158,7 @@ class RobotPolicyController:
                         self._set_command(0.0, 0.0, 0.0)
                         self.policy.forward(dt, self.command)
                         return
-                    vx, vy, yaw_rate = self.kino_plan_result.commands[self.kino_command_index]
+                    vx, vy, yaw_rate = next_command if next_command is not None else self.kino_plan_result.commands[self.kino_command_index]
                     self._set_command(vx, vy, yaw_rate)
                     self.policy.forward(dt, self.command)
                     self.physics_step_count += 1
@@ -2315,6 +2380,8 @@ class RobotPolicyController:
             print("DEBUG: exiting control loop reason=error")
             raise
 
+        if is_kinodynamic_planner(self.planner_mode):
+            self._save_kino_execution_trace()
         print(f"DEBUG: exiting control loop reason={exit_reason}")
         if self.phase == Phase.GOAL_REACHED and self.mode == "waypoint":
             print("Reached the final waypoint and stopped in the goal region.")

@@ -86,7 +86,18 @@ python -u ausros_planning_locomotion_demo.py \
   --max-steps 3000
 ```
 
-## 7. Spot env-only MCTS
+## 7. Plot latest kino-RRT plan
+
+```bash
+cd /home/u7160740/Projects/AusrosWS_isaac51
+python plot_kino_rrt_plan.py \
+  --env envs/narrow_passage.json \
+  --plan paths/latest_kino_rrt_plan.json \
+  --guide paths/narrow_passage_sparse_failure.json \
+  --save figures/kino_rrt_plan.png
+```
+
+## 8. Spot env-only MCTS
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51
@@ -100,7 +111,7 @@ python -u ausros_planning_locomotion_demo.py \
   --max-steps 3000
 ```
 
-## 8. Spot path-guided MCTS
+## 9. Spot path-guided MCTS
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51
@@ -115,7 +126,7 @@ python -u ausros_planning_locomotion_demo.py \
   --max-steps 3000
 ```
 
-## 9. Optional ANYmal and H1 kinodynamic commands
+## 10. Optional ANYmal and H1 kinodynamic commands
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51

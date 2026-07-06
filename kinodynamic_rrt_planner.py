@@ -159,6 +159,7 @@ def save_kinodynamic_plan(
     environment_path: str | None,
     start: KinoState,
     goal: Point2D,
+    executed_trajectory: list[dict[str, object]] | None = None,
 ) -> None:
     payload = {
         "planner": planner_name,
@@ -182,6 +183,8 @@ def save_kinodynamic_plan(
             for node in result.nodes
         ],
     }
+    if executed_trajectory is not None:
+        payload["executed_trajectory"] = executed_trajectory
     destination = Path(save_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(payload, indent=2), encoding="utf-8")
