@@ -15,3 +15,8 @@ configs/*_calibration.json
 # Generated execution logs
 paths/*_execution.json
 paths/latest_rrt_*_execution.json
+
+# Internal workshop notes
+DEMO_COMMANDS.md
+WORKSHOP_CODE_WALKTHROUGH.md
+DEMO_COMMANDS_ivan.md
