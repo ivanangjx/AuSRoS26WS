@@ -360,7 +360,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--replan-threshold", type=float, default=1.0, help="Deviation threshold in meters before replanning.")
     parser.add_argument("--replan-cooldown", type=float, default=3.0, help="Minimum simulated seconds between replans.")
     parser.add_argument("--max-replans", type=int, default=5, help="Maximum number of online replans per run.")
-    parser.add_argument("--mcts-rollouts", type=int, default=MCTS_NUM_ROLLOUTS, help="Number of command rollouts per MCTS update.")
+    parser.add_argument("--mcts-rollouts", type=int, default=MCTS_NUM_ROLLOUTS, help="Total command-sequence evaluations per kinematic MCTS update, including the zero-command baseline when positive.")
     parser.add_argument("--mcts-horizon", type=int, default=MCTS_HORIZON_STEPS, help="Horizon length in rollout steps.")
     parser.add_argument("--mcts-dt", type=float, default=MCTS_ROLLOUT_DT, help="Kinematic rollout timestep in seconds.")
     parser.add_argument(
@@ -417,7 +417,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=MCTS_MAX_RENDERED_ROLLOUTS,
         help="Maximum number of kinematic MCTS candidate rollouts to draw per planning update.",
     )
-    parser.add_argument("--ppo-rollouts", type=int, default=PPO_MCTS_ROLLOUTS, help="Number of PPO rollout sequences to evaluate per planning update.")
+    parser.add_argument("--ppo-rollouts", type=int, default=PPO_MCTS_ROLLOUTS, help="Total PPO command-sequence evaluations per planning update, including the zero-command baseline when positive.")
     parser.add_argument("--ppo-horizon", type=int, default=PPO_MCTS_HORIZON, help="PPO rollout horizon in command steps.")
     parser.add_argument(
         "--ppo-command-duration",

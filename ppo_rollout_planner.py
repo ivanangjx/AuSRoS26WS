@@ -11,6 +11,7 @@ planner, but it is a first controller-aware proof of concept.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import math
 import random
@@ -23,6 +24,7 @@ from mcts_command_planner import (
     DEFAULT_MCTS_CLEARANCE_WEIGHT,
     DEFAULT_MCTS_GOAL_WEIGHT,
     DEFAULT_MCTS_PATH_WEIGHT,
+    run_ucb_mcts,
 )
 from rrt_planner import RectObstacle, inflate_obstacles
 from utils.geometry import point_to_polyline_distance
@@ -30,6 +32,12 @@ from utils.geometry import point_to_polyline_distance
 
 Point2D = tuple[float, float]
 Command = tuple[float, float, float]
+_ROOT_VELOCITY_GET_WARNING_EMITTED = False
+_ROOT_VELOCITY_SET_WARNING_EMITTED = False
+_JOINT_STATE_GET_WARNING_EMITTED = False
+_JOINT_STATE_SET_WARNING_EMITTED = False
+_JOINT_TARGET_SET_WARNING_EMITTED = False
+_POLICY_STATE_WARNING_EMITTED = False
 
 
 @dataclass(frozen=True)
@@ -98,6 +106,245 @@ class PpoRolloutResult:
         return self.trajectory[-1] if self.trajectory else None
 
 
+def _warn_missing_root_velocity_get(robot: object) -> None:
+    global _ROOT_VELOCITY_GET_WARNING_EMITTED
+    if _ROOT_VELOCITY_GET_WARNING_EMITTED:
+        return
+    _ROOT_VELOCITY_GET_WARNING_EMITTED = True
+    print(
+        "Warning: ppo_rollout_planner could not read root velocities from "
+        f"{type(robot).__name__}; snapshotting zero linear/angular velocity for Isaac 5.1 compatibility."
+    )
+
+
+def _warn_missing_root_velocity_set(robot: object) -> None:
+    global _ROOT_VELOCITY_SET_WARNING_EMITTED
+    if _ROOT_VELOCITY_SET_WARNING_EMITTED:
+        return
+    _ROOT_VELOCITY_SET_WARNING_EMITTED = True
+    print(
+        "Warning: ppo_rollout_planner could not restore root velocities on "
+        f"{type(robot).__name__}; skipping linear/angular velocity restore for Isaac 5.1 compatibility."
+    )
+
+
+def _warn_missing_joint_state_get(robot: object) -> None:
+    global _JOINT_STATE_GET_WARNING_EMITTED
+    if _JOINT_STATE_GET_WARNING_EMITTED:
+        return
+    _JOINT_STATE_GET_WARNING_EMITTED = True
+    print(
+        "Warning: ppo_rollout_planner could not read articulation joint state from "
+        f"{type(robot).__name__}; snapshotting empty DOF state for Isaac 5.1 compatibility."
+    )
+
+
+def _warn_missing_joint_state_set(robot: object) -> None:
+    global _JOINT_STATE_SET_WARNING_EMITTED
+    if _JOINT_STATE_SET_WARNING_EMITTED:
+        return
+    _JOINT_STATE_SET_WARNING_EMITTED = True
+    print(
+        "Warning: ppo_rollout_planner could not restore articulation joint state on "
+        f"{type(robot).__name__}; skipping DOF state restore for Isaac 5.1 compatibility."
+    )
+
+
+def _warn_missing_joint_target_set(robot: object) -> None:
+    global _JOINT_TARGET_SET_WARNING_EMITTED
+    if _JOINT_TARGET_SET_WARNING_EMITTED:
+        return
+    _JOINT_TARGET_SET_WARNING_EMITTED = True
+    print(
+        "Warning: ppo_rollout_planner could not restore articulation joint position targets on "
+        f"{type(robot).__name__}; skipping DOF target restore for Isaac 5.1 compatibility."
+    )
+
+
+def _warn_missing_policy_state_attr(policy: object, attr_name: str) -> None:
+    global _POLICY_STATE_WARNING_EMITTED
+    if _POLICY_STATE_WARNING_EMITTED:
+        return
+    _POLICY_STATE_WARNING_EMITTED = True
+    print(
+        "Warning: ppo_rollout_planner could not access optional policy history attribute "
+        f"{attr_name!r} on {type(policy).__name__}; skipping unavailable policy-state snapshot/restore fields."
+    )
+
+
+def _to_numpy_array(value: object) -> np.ndarray:
+    array_like = value
+    if hasattr(array_like, "detach"):
+        array_like = array_like.detach()
+    if hasattr(array_like, "cpu"):
+        array_like = array_like.cpu()
+    if hasattr(array_like, "numpy"):
+        try:
+            array_like = array_like.numpy()
+        except TypeError:
+            pass
+    return np.asarray(array_like, dtype=np.float32)
+
+
+def _copy_policy_state_value(value: object) -> object:
+    if value is None:
+        return None
+    if hasattr(value, "clone"):
+        return value.clone()
+    if hasattr(value, "copy"):
+        return value.copy()
+    return copy.deepcopy(value)
+
+
+def _restore_policy_state_value(value: object) -> object:
+    return _copy_policy_state_value(value)
+
+
+def _get_optional_policy_state_attr(policy: object, attr_name: str, default: object = None) -> object:
+    if hasattr(policy, attr_name):
+        return getattr(policy, attr_name)
+    _warn_missing_policy_state_attr(policy, attr_name)
+    return default
+
+
+def _restore_optional_policy_state_attr(policy: object, attr_name: str, value: object) -> None:
+    if not hasattr(policy, attr_name):
+        _warn_missing_policy_state_attr(policy, attr_name)
+        return
+    setattr(policy, attr_name, _restore_policy_state_value(value))
+
+
+def _as_float_tuple(value: object, expected_len: int = 3) -> tuple[float, ...]:
+    array = _to_numpy_array(value)
+    if array.size == 0:
+        return tuple(0.0 for _ in range(expected_len))
+
+    if array.ndim > 1 and array.shape[-1] == expected_len:
+        flat = array.reshape(-1, expected_len)[0]
+    else:
+        flat = array.reshape(-1)
+
+    if flat.size < expected_len:
+        padded = np.zeros(expected_len, dtype=np.float32)
+        padded[: flat.size] = flat
+        flat = padded
+    else:
+        flat = flat[:expected_len]
+    return tuple(float(component) for component in flat.tolist())
+
+
+def _as_float_sequence(value: object) -> tuple[float, ...]:
+    array = _to_numpy_array(value)
+    if array.size == 0:
+        return tuple()
+
+    if array.ndim > 1:
+        flat = array.reshape(array.shape[0], -1)[0]
+    else:
+        flat = array.reshape(-1)
+    return tuple(float(component) for component in flat.tolist())
+
+
+def _get_articulation_joint_state(robot: object) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    if hasattr(robot, "get_dof_positions") and hasattr(robot, "get_dof_velocities"):
+        return _as_float_sequence(robot.get_dof_positions()), _as_float_sequence(robot.get_dof_velocities())
+
+    if hasattr(robot, "get_joint_positions") and hasattr(robot, "get_joint_velocities"):
+        return _as_float_sequence(robot.get_joint_positions()), _as_float_sequence(robot.get_joint_velocities())
+
+    _warn_missing_joint_state_get(robot)
+    return tuple(), tuple()
+
+
+def _set_articulation_joint_state(
+    robot: object,
+    dof_positions: tuple[float, ...],
+    dof_velocities: tuple[float, ...],
+) -> None:
+    if not dof_positions and not dof_velocities:
+        _warn_missing_joint_state_set(robot)
+        return
+
+    if hasattr(robot, "set_dof_positions") and hasattr(robot, "set_dof_velocities"):
+        robot.set_dof_positions(np.asarray([dof_positions], dtype=np.float32))
+        robot.set_dof_velocities(np.asarray([dof_velocities], dtype=np.float32))
+        return
+
+    if hasattr(robot, "set_joint_positions") and hasattr(robot, "set_joint_velocities"):
+        robot.set_joint_positions(np.asarray(dof_positions, dtype=np.float32))
+        robot.set_joint_velocities(np.asarray(dof_velocities, dtype=np.float32))
+        return
+
+    _warn_missing_joint_state_set(robot)
+
+
+def _get_articulation_joint_position_targets(robot: object) -> tuple[float, ...] | None:
+    if hasattr(robot, "get_dof_position_targets"):
+        return _as_float_sequence(robot.get_dof_position_targets())
+
+    if hasattr(robot, "get_joint_position_targets"):
+        return _as_float_sequence(robot.get_joint_position_targets())
+
+    return None
+
+
+def _set_articulation_joint_position_targets(robot: object, dof_position_targets: tuple[float, ...]) -> None:
+    if not dof_position_targets:
+        return
+
+    if hasattr(robot, "set_dof_position_targets"):
+        robot.set_dof_position_targets(np.asarray([dof_position_targets], dtype=np.float32))
+        return
+
+    if hasattr(robot, "set_joint_position_targets"):
+        robot.set_joint_position_targets(np.asarray(dof_position_targets, dtype=np.float32))
+        return
+
+    _warn_missing_joint_target_set(robot)
+
+
+def _get_articulation_root_velocities(robot: object) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    if hasattr(robot, "get_velocities"):
+        velocities = robot.get_velocities()
+        if isinstance(velocities, (tuple, list)) and len(velocities) >= 2:
+            linear_velocity, angular_velocity = velocities[0], velocities[1]
+        else:
+            velocity_array = _to_numpy_array(velocities)
+            linear_velocity = velocity_array[..., :3]
+            angular_velocity = velocity_array[..., 3:6]
+        return _as_float_tuple(linear_velocity), _as_float_tuple(angular_velocity)
+
+    if hasattr(robot, "get_linear_velocity") and hasattr(robot, "get_angular_velocity"):
+        return _as_float_tuple(robot.get_linear_velocity()), _as_float_tuple(robot.get_angular_velocity())
+
+    _warn_missing_root_velocity_get(robot)
+    zero_velocity = (0.0, 0.0, 0.0)
+    return zero_velocity, zero_velocity
+
+
+def _set_articulation_root_velocities(
+    robot: object,
+    linear_velocity: object,
+    angular_velocity: object,
+) -> None:
+    linear_velocity_tuple = _as_float_tuple(linear_velocity)
+    angular_velocity_tuple = _as_float_tuple(angular_velocity)
+
+    if hasattr(robot, "set_velocities"):
+        robot.set_velocities(
+            linear_velocities=np.asarray([linear_velocity_tuple], dtype=np.float32),
+            angular_velocities=np.asarray([angular_velocity_tuple], dtype=np.float32),
+        )
+        return
+
+    if hasattr(robot, "set_linear_velocity") and hasattr(robot, "set_angular_velocity"):
+        robot.set_linear_velocity(np.asarray(linear_velocity_tuple, dtype=np.float32))
+        robot.set_angular_velocity(np.asarray(angular_velocity_tuple, dtype=np.float32))
+        return
+
+    _warn_missing_root_velocity_set(robot)
+
+
 def quaternion_wxyz_to_yaw(quaternion: tuple[float, float, float, float]) -> float:
     w, x, y, z = quaternion
     siny_cosp = 2.0 * (w * z + x * y)
@@ -117,28 +364,26 @@ def measure_pose_error(reference_pose: PoseSample, restored_pose: PoseSample) ->
 def snapshot_spot_policy_state(spot_policy: object) -> PolicyStateSnapshot:
     """Capture articulation root state, DOF state, and Spot policy history."""
     position_wp, orientation_wp = spot_policy.robot.get_world_pose()
-    linear_vel_wp, angular_vel_wp = spot_policy.robot.get_velocities()
-    dof_positions_wp = spot_policy.robot.get_dof_positions()
-    dof_velocities_wp = spot_policy.robot.get_dof_velocities()
+    linear_velocity, angular_velocity = _get_articulation_root_velocities(spot_policy.robot)
+    dof_positions, dof_velocities = _get_articulation_joint_state(spot_policy.robot)
 
     dof_position_targets: tuple[float, ...] | None = None
     try:
-        dof_position_targets_wp = spot_policy.robot.get_dof_position_targets()
-        dof_position_targets = tuple(float(value) for value in dof_position_targets_wp.numpy()[0].tolist())
+        dof_position_targets = _get_articulation_joint_position_targets(spot_policy.robot)
     except Exception:
         dof_position_targets = None
 
     return PolicyStateSnapshot(
         root_position=tuple(float(value) for value in np.asarray(position_wp, dtype=np.float32).tolist()),
         root_orientation=tuple(float(value) for value in np.asarray(orientation_wp, dtype=np.float32).tolist()),
-        root_linear_velocity=tuple(float(value) for value in linear_vel_wp.numpy()[0].tolist()),
-        root_angular_velocity=tuple(float(value) for value in angular_vel_wp.numpy()[0].tolist()),
-        dof_positions=tuple(float(value) for value in dof_positions_wp.numpy()[0].tolist()),
-        dof_velocities=tuple(float(value) for value in dof_velocities_wp.numpy()[0].tolist()),
+        root_linear_velocity=linear_velocity,
+        root_angular_velocity=angular_velocity,
+        dof_positions=dof_positions,
+        dof_velocities=dof_velocities,
         dof_position_targets=dof_position_targets,
-        previous_action=spot_policy._previous_action.clone() if spot_policy._previous_action is not None else None,
-        current_action=spot_policy._current_action.clone() if spot_policy._current_action is not None else None,
-        policy_counter=int(spot_policy._policy_counter),
+        previous_action=_copy_policy_state_value(_get_optional_policy_state_attr(spot_policy, "_previous_action")),
+        current_action=_copy_policy_state_value(_get_optional_policy_state_attr(spot_policy, "_current_action")),
+        policy_counter=int(_get_optional_policy_state_attr(spot_policy, "_policy_counter", 0)),
     )
 
 
@@ -148,18 +393,22 @@ def restore_spot_policy_state(spot_policy: object, snapshot: PolicyStateSnapshot
         position=np.asarray(snapshot.root_position, dtype=np.float32),
         orientation=np.asarray(snapshot.root_orientation, dtype=np.float32),
     )
-    spot_policy.robot.set_dof_positions(np.asarray([snapshot.dof_positions], dtype=np.float32))
-    spot_policy.robot.set_dof_velocities(np.asarray([snapshot.dof_velocities], dtype=np.float32))
-    spot_policy.robot.set_velocities(
-        linear_velocities=np.asarray([snapshot.root_linear_velocity], dtype=np.float32),
-        angular_velocities=np.asarray([snapshot.root_angular_velocity], dtype=np.float32),
+    _set_articulation_joint_state(
+        spot_policy.robot,
+        snapshot.dof_positions,
+        snapshot.dof_velocities,
+    )
+    _set_articulation_root_velocities(
+        spot_policy.robot,
+        snapshot.root_linear_velocity,
+        snapshot.root_angular_velocity,
     )
     if snapshot.dof_position_targets is not None:
-        spot_policy.robot.set_dof_position_targets(np.asarray([snapshot.dof_position_targets], dtype=np.float32))
+        _set_articulation_joint_position_targets(spot_policy.robot, snapshot.dof_position_targets)
 
-    spot_policy._previous_action = snapshot.previous_action.clone() if snapshot.previous_action is not None else None
-    spot_policy._current_action = snapshot.current_action.clone() if snapshot.current_action is not None else None
-    spot_policy._policy_counter = int(snapshot.policy_counter)
+    _restore_optional_policy_state_attr(spot_policy, "_previous_action", snapshot.previous_action)
+    _restore_optional_policy_state_attr(spot_policy, "_current_action", snapshot.current_action)
+    _restore_optional_policy_state_attr(spot_policy, "_policy_counter", int(snapshot.policy_counter))
 
 
 class PpoRolloutEvaluator:
@@ -394,7 +643,11 @@ class PpoRolloutEvaluator:
 
 
 class PpoRolloutPlanner:
-    """Experimental command planner using real PPO rollouts for scoring."""
+    """Experimental UCB-style MCTS planner using real PPO rollouts for scoring.
+
+    `num_rollouts` is the total command-sequence evaluation budget per planning
+    call, including the zero-command baseline when the budget is positive.
+    """
 
     def __init__(
         self,
@@ -410,38 +663,42 @@ class PpoRolloutPlanner:
         self.seed = seed
         self._rng = random.Random(seed)
 
-    def _sample_command_sequence(self, previous_command: Command | None) -> tuple[Command, ...]:
-        commands: list[Command] = []
-        current_command = previous_command if previous_command is not None else self._rng.choice(self.actions)
-        for _ in range(self.horizon_steps):
-            if commands and self._rng.random() < 0.65:
-                current_command = commands[-1]
-            elif previous_command is not None and not commands and self._rng.random() < 0.30:
-                current_command = previous_command
-            else:
-                current_command = self._rng.choice(self.actions)
-            commands.append(current_command)
-        return tuple(commands)
-
     def plan(
         self,
         *,
         previous_command: Command | None = None,
         evaluate_sequence: Callable[[tuple[Command, ...]], PpoRolloutResult],
     ) -> PpoRolloutResult:
-        best_result = evaluate_sequence(tuple((0.0, 0.0, 0.0) for _ in range(self.horizon_steps)))
+        evaluation_cache: dict[tuple[Command, ...], PpoRolloutResult] = {}
 
-        for action in self.actions:
-            repeated_command_sequence = tuple(action for _ in range(self.horizon_steps))
-            result = evaluate_sequence(repeated_command_sequence)
-            if result.score > best_result.score:
-                best_result = result
+        def cached_evaluate_sequence(command_sequence: tuple[Command, ...]) -> PpoRolloutResult:
+            cached_result = evaluation_cache.get(command_sequence)
+            if cached_result is not None:
+                return cached_result
+            result = evaluate_sequence(command_sequence)
+            evaluation_cache[command_sequence] = result
+            return result
 
-        for _ in range(max(0, self.num_rollouts - len(self.actions) - 1)):
-            result = evaluate_sequence(self._sample_command_sequence(previous_command=previous_command))
-            if result.score > best_result.score:
-                best_result = result
-
+        best_result, _ = run_ucb_mcts(
+            actions=self.actions,
+            horizon_steps=self.horizon_steps,
+            num_simulations=self.num_rollouts,
+            previous_command=previous_command,
+            rng=self._rng,
+            evaluate_sequence=cached_evaluate_sequence,
+            score_fn=lambda result: result.score,
+            zero_budget_result=PpoRolloutResult(
+                score=-1e9,
+                commands=tuple(),
+                trajectory=tuple(),
+                collided=False,
+                out_of_bounds=False,
+                final_distance=float("inf"),
+                min_clearance=float("inf"),
+                restore_error=PoseError(dx=0.0, dy=0.0, dz=0.0, dyaw=0.0),
+                planning_failed=True,
+            ),
+        )
         return best_result
 
 

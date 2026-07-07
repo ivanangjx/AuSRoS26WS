@@ -1,18 +1,13 @@
 #!/usr/bin/env python3
 
-"""Lightweight command-space online planner for workshop Spot demos.
-
-Despite the class name, this first version uses a random-shooting MPC-style
-search over discrete commands rather than full UCT tree search. That keeps the
-implementation short and robust while still planning in the same command space
-that the Spot PPO controller consumes: [vx, vy, yaw_rate].
-"""
+"""Lightweight UCB-style command-space MCTS for workshop Spot demos."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import random
+from typing import Callable, TypeVar
 
 from rrt_planner import RectObstacle, inflate_obstacles
 from utils.geometry import point_to_polyline_distance
@@ -23,6 +18,8 @@ Command = tuple[float, float, float]
 DEFAULT_MCTS_GOAL_WEIGHT = 6.0
 DEFAULT_MCTS_CLEARANCE_WEIGHT = 10.0
 DEFAULT_MCTS_PATH_WEIGHT = 4.0
+DEFAULT_MCTS_UCB_EXPLORATION = 1.4
+DEFAULT_MCTS_SCORE_NORMALIZATION = 100.0
 
 DEFAULT_ACTIONS: tuple[Command, ...] = (
     (0.40, 0.0, 0.00),
@@ -82,8 +79,167 @@ class RolloutVisualization:
     out_of_bounds: bool
 
 
+ResultT = TypeVar("ResultT")
+
+
+@dataclass
+class _SequenceSearchNode:
+    prefix_commands: tuple[Command, ...]
+    parent: "_SequenceSearchNode | None"
+    visits: int = 0
+    total_value: float = 0.0
+    children: dict[Command, "_SequenceSearchNode"] = field(default_factory=dict)
+    untried_actions: list[Command] = field(default_factory=list)
+    best_result: object | None = None
+    best_score: float = -float("inf")
+
+    @property
+    def depth(self) -> int:
+        return len(self.prefix_commands)
+
+    @property
+    def mean_value(self) -> float:
+        return self.total_value / self.visits if self.visits > 0 else 0.0
+
+
+def _initial_action_order(actions: tuple[Command, ...], *, rng: random.Random) -> list[Command]:
+    ordered_actions = list(actions)
+    rng.shuffle(ordered_actions)
+    return ordered_actions
+
+
+def _rollout_completion(
+    *,
+    prefix_commands: tuple[Command, ...],
+    actions: tuple[Command, ...],
+    horizon_steps: int,
+    previous_command: Command | None,
+    rng: random.Random,
+) -> tuple[Command, ...]:
+    commands = list(prefix_commands)
+    while len(commands) < horizon_steps:
+        if commands and rng.random() < 0.65:
+            next_command = commands[-1]
+        elif not commands and previous_command is not None and rng.random() < 0.25:
+            next_command = previous_command
+        else:
+            next_command = rng.choice(actions)
+        commands.append(next_command)
+    return tuple(commands)
+
+
+def _normalized_rollout_value(score: float) -> float:
+    return math.tanh(score / DEFAULT_MCTS_SCORE_NORMALIZATION)
+
+
+def _ucb_score(parent: _SequenceSearchNode, child: _SequenceSearchNode, *, exploration_constant: float) -> float:
+    if child.visits == 0:
+        return float("inf")
+    exploration = exploration_constant * math.sqrt(math.log(max(1, parent.visits)) / child.visits)
+    return child.mean_value + exploration
+
+
+def run_ucb_mcts(
+    *,
+    actions: tuple[Command, ...],
+    horizon_steps: int,
+    num_simulations: int,
+    previous_command: Command | None,
+    rng: random.Random,
+    evaluate_sequence: Callable[[tuple[Command, ...]], ResultT],
+    score_fn: Callable[[ResultT], float],
+    exploration_constant: float = DEFAULT_MCTS_UCB_EXPLORATION,
+    zero_budget_result: ResultT | None = None,
+) -> tuple[ResultT, tuple[ResultT, ...]]:
+    """Search over discrete command sequences with UCB-guided tree expansion.
+
+    `num_simulations` is the total evaluation budget. When the budget is at least
+    one, the first evaluation is always the zero-command baseline. Remaining
+    budget, if any, is spent on UCB-guided simulations.
+    """
+
+    if num_simulations <= 0 and zero_budget_result is not None:
+        return zero_budget_result, tuple()
+
+    root = _SequenceSearchNode(
+        prefix_commands=tuple(),
+        parent=None,
+        untried_actions=_initial_action_order(actions, rng=rng) if horizon_steps > 0 else [],
+    )
+    candidate_results: list[ResultT] = []
+
+    zero_sequence = tuple((0.0, 0.0, 0.0) for _ in range(horizon_steps))
+    best_result = evaluate_sequence(zero_sequence)
+    best_score = score_fn(best_result)
+    candidate_results.append(best_result)
+    root.visits = 1
+    root.total_value = _normalized_rollout_value(best_score)
+    root.best_result = best_result
+    root.best_score = best_score
+
+    if num_simulations <= 0:
+        return best_result, tuple(candidate_results)
+
+    simulation_budget = max(0, num_simulations - 1)
+    for _ in range(simulation_budget):
+        node = root
+        while node.depth < horizon_steps and not node.untried_actions and node.children:
+            node = max(
+                node.children.values(),
+                key=lambda child: _ucb_score(node, child, exploration_constant=exploration_constant),
+            )
+
+        if node.depth < horizon_steps and node.untried_actions:
+            action = node.untried_actions.pop()
+            node = node.children.setdefault(
+                action,
+                _SequenceSearchNode(
+                    prefix_commands=node.prefix_commands + (action,),
+                    parent=node,
+                    untried_actions=_initial_action_order(actions, rng=rng)
+                    if len(node.prefix_commands) + 1 < horizon_steps
+                    else [],
+                ),
+            )
+
+        full_sequence = _rollout_completion(
+            prefix_commands=node.prefix_commands,
+            actions=actions,
+            horizon_steps=horizon_steps,
+            previous_command=previous_command,
+            rng=rng,
+        )
+        result = evaluate_sequence(full_sequence)
+        score = score_fn(result)
+        candidate_results.append(result)
+        if score > best_score:
+            best_result = result
+            best_score = score
+
+        normalized_value = _normalized_rollout_value(score)
+        current: _SequenceSearchNode | None = node
+        while current is not None:
+            current.visits += 1
+            current.total_value += normalized_value
+            if score > current.best_score:
+                current.best_result = result
+                current.best_score = score
+            current = current.parent
+
+    if root.children:
+        selected_child = max(
+            root.children.values(),
+            key=lambda child: (child.visits, child.mean_value),
+        )
+        selected_result = selected_child.best_result if selected_child.best_result is not None else best_result
+    else:
+        selected_result = best_result
+
+    return selected_result, tuple(candidate_results)
+
+
 class CommandMCTSPlanner:
-    """Workshop-friendly command planner using random-shooting MPC rollouts."""
+    """Workshop-friendly command planner using UCB-guided MCTS rollouts."""
 
     def __init__(
         self,
@@ -152,19 +308,6 @@ class CommandMCTSPlanner:
             over_y = max(-point[1], point[1] - self.world_size[1], 0.0)
             return -math.hypot(over_x, over_y)
         return min(point[0], self.world_size[0] - point[0], point[1], self.world_size[1] - point[1])
-
-    def _sample_rollout_commands(self, previous_command: Command | None) -> tuple[Command, ...]:
-        commands: list[Command] = []
-        current_command = previous_command if previous_command is not None else self._rng.choice(self.actions)
-        for _ in range(self.horizon_steps):
-            if commands and self._rng.random() < 0.65:
-                current_command = commands[-1]
-            elif previous_command is not None and not commands and self._rng.random() < 0.25:
-                current_command = previous_command
-            else:
-                current_command = self._rng.choice(self.actions)
-            commands.append(current_command)
-        return tuple(commands)
 
     def _score_rollout(
         self,
@@ -266,6 +409,62 @@ class CommandMCTSPlanner:
             out_of_bounds=rollout_result.out_of_bounds,
         )
 
+    def _zero_budget_result(
+        self,
+        *,
+        start_state: KinematicState,
+        goal_xy: Point2D,
+        path_points: tuple[Point2D, ...] | None,
+        path_target_xy: Point2D | None,
+    ) -> RolloutResult:
+        min_clearance = self._clearance_to_world_bounds((start_state.x, start_state.y))
+        collided = False
+        out_of_bounds = min_clearance < 0.0
+        obstacle_proximity_penalty = 0.0
+        for obstacle in self.inflated_obstacles:
+            clearance = self._clearance_to_obstacle((start_state.x, start_state.y), obstacle)
+            min_clearance = min(min_clearance, clearance)
+            if clearance < 0.0:
+                collided = True
+            elif clearance < 0.75:
+                obstacle_proximity_penalty += (0.75 - clearance) ** 2
+
+        final_path_distance = point_to_polyline_distance((start_state.x, start_state.y), path_points) if path_points else float("inf")
+        path_target_distance = (
+            math.hypot(path_target_xy[0] - start_state.x, path_target_xy[1] - start_state.y)
+            if path_target_xy is not None
+            else float("inf")
+        )
+        path_tracking_penalty = self.path_weight * final_path_distance if math.isfinite(final_path_distance) else 0.0
+        final_distance = math.hypot(goal_xy[0] - start_state.x, goal_xy[1] - start_state.y)
+        goal_bonus = 100.0 if final_distance <= self.goal_radius else 0.0
+        collision_penalty = 500.0 if collided else 0.0
+        out_of_bounds_penalty = 250.0 if out_of_bounds else 0.0
+        score = (
+            goal_bonus
+            - 0.5 * self.goal_weight * final_distance
+            - collision_penalty
+            - out_of_bounds_penalty
+            - self.clearance_weight * obstacle_proximity_penalty
+            - path_tracking_penalty
+        )
+        return RolloutResult(
+            score=score,
+            commands=tuple(),
+            trajectory=(start_state,),
+            collided=collided,
+            out_of_bounds=out_of_bounds,
+            final_distance=final_distance,
+            min_clearance=min_clearance,
+            goal_bonus=goal_bonus,
+            collision_penalty=collision_penalty,
+            out_of_bounds_penalty=out_of_bounds_penalty,
+            obstacle_proximity_penalty=obstacle_proximity_penalty,
+            final_path_distance=final_path_distance,
+            path_target_distance=path_target_distance,
+            path_tracking_penalty=path_tracking_penalty,
+        )
+
     def plan(
         self,
         *,
@@ -276,51 +475,58 @@ class CommandMCTSPlanner:
         path_target_xy: Point2D | None = None,
     ) -> RolloutResult:
         start_state = KinematicState(x=start_pose[0], y=start_pose[1], yaw=start_pose[2])
-        candidate_results: list[RolloutResult] = []
-        best_result = self._score_rollout(
-            start_state,
-            goal_xy,
-            tuple((0.0, 0.0, 0.0) for _ in range(self.horizon_steps)),
-            previous_command,
-            path_points,
-            path_target_xy,
+        selected_result, candidate_results = run_ucb_mcts(
+            actions=self.actions,
+            horizon_steps=self.horizon_steps,
+            num_simulations=self.num_rollouts,
+            previous_command=previous_command,
+            rng=self._rng,
+            evaluate_sequence=lambda commands: self._score_rollout(
+                start_state,
+                goal_xy,
+                commands,
+                previous_command,
+                path_points,
+                path_target_xy,
+            ),
+            score_fn=lambda result: result.score,
+            zero_budget_result=self._zero_budget_result(
+                start_state=start_state,
+                goal_xy=goal_xy,
+                path_points=path_points,
+                path_target_xy=path_target_xy,
+            ),
         )
-        candidate_results.append(best_result)
-
-        for action in self.actions:
-            warm_start_commands = tuple(action for _ in range(self.horizon_steps))
-            result = self._score_rollout(start_state, goal_xy, warm_start_commands, previous_command, path_points, path_target_xy)
-            candidate_results.append(result)
-            if result.score > best_result.score:
-                best_result = result
-
-        for _ in range(max(0, self.num_rollouts - len(self.actions) - 1)):
-            commands = self._sample_rollout_commands(previous_command)
-            result = self._score_rollout(start_state, goal_xy, commands, previous_command, path_points, path_target_xy)
-            candidate_results.append(result)
-            if result.score > best_result.score:
-                best_result = result
+        unique_candidate_results: dict[tuple[Command, ...], RolloutResult] = {}
+        for result in candidate_results:
+            existing_result = unique_candidate_results.get(result.commands)
+            if existing_result is None or result.score > existing_result.score:
+                unique_candidate_results[result.commands] = result
+        ranked_candidates = tuple(
+            self._to_rollout_visualization(result)
+            for result in sorted(unique_candidate_results.values(), key=lambda result: result.score, reverse=True)
+        )
 
         return RolloutResult(
-            score=best_result.score,
-            commands=best_result.commands,
-            trajectory=best_result.trajectory,
-            collided=best_result.collided,
-            out_of_bounds=best_result.out_of_bounds,
-            final_distance=best_result.final_distance,
-            min_clearance=best_result.min_clearance,
-            goal_progress_reward=best_result.goal_progress_reward,
-            goal_bonus=best_result.goal_bonus,
-            collision_penalty=best_result.collision_penalty,
-            out_of_bounds_penalty=best_result.out_of_bounds_penalty,
-            obstacle_proximity_penalty=best_result.obstacle_proximity_penalty,
-            yaw_rate_penalty=best_result.yaw_rate_penalty,
-            command_change_penalty=best_result.command_change_penalty,
-            final_path_distance=best_result.final_path_distance,
-            path_target_distance=best_result.path_target_distance,
-            path_progress_reward=best_result.path_progress_reward,
-            path_tracking_penalty=best_result.path_tracking_penalty,
-            candidate_rollouts=tuple(self._to_rollout_visualization(result) for result in candidate_results),
+            score=selected_result.score,
+            commands=selected_result.commands,
+            trajectory=selected_result.trajectory,
+            collided=selected_result.collided,
+            out_of_bounds=selected_result.out_of_bounds,
+            final_distance=selected_result.final_distance,
+            min_clearance=selected_result.min_clearance,
+            goal_progress_reward=selected_result.goal_progress_reward,
+            goal_bonus=selected_result.goal_bonus,
+            collision_penalty=selected_result.collision_penalty,
+            out_of_bounds_penalty=selected_result.out_of_bounds_penalty,
+            obstacle_proximity_penalty=selected_result.obstacle_proximity_penalty,
+            yaw_rate_penalty=selected_result.yaw_rate_penalty,
+            command_change_penalty=selected_result.command_change_penalty,
+            final_path_distance=selected_result.final_path_distance,
+            path_target_distance=selected_result.path_target_distance,
+            path_progress_reward=selected_result.path_progress_reward,
+            path_tracking_penalty=selected_result.path_tracking_penalty,
+            candidate_rollouts=ranked_candidates,
         )
 
 
