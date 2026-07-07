@@ -1,0 +1,6 @@
+{
+  "model": "scaled_command_v1",
+  "vx_scale": 1.0,
+  "vy_scale": 1.0,
+  "yaw_rate_scale": 1.10
+}
