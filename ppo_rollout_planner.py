@@ -431,8 +431,21 @@ class PpoRolloutEvaluator:
         self.clearance_weight = clearance_weight
         self.path_weight = path_weight
 
+    def _bounds_margin(self) -> float:
+        return max(0.0, self.obstacle_inflation)
+
+    def _valid_bounds(self) -> tuple[float, float, float, float]:
+        margin = self._bounds_margin()
+        return (
+            margin,
+            self.world_size[0] - margin,
+            margin,
+            self.world_size[1] - margin,
+        )
+
     def _is_in_bounds(self, point: Point2D) -> bool:
-        return 0.0 <= point[0] <= self.world_size[0] and 0.0 <= point[1] <= self.world_size[1]
+        min_x, max_x, min_y, max_y = self._valid_bounds()
+        return min_x <= max_x and min_y <= max_y and min_x <= point[0] <= max_x and min_y <= point[1] <= max_y
 
     def _clearance_to_obstacle(self, point: Point2D, obstacle: RectObstacle) -> float:
         hx, hy = obstacle.half_extents
@@ -445,11 +458,12 @@ class PpoRolloutEvaluator:
         return math.hypot(outside_dx, outside_dy)
 
     def _clearance_to_world_bounds(self, point: Point2D) -> float:
+        min_x, max_x, min_y, max_y = self._valid_bounds()
         if not self._is_in_bounds(point):
-            over_x = max(-point[0], point[0] - self.world_size[0], 0.0)
-            over_y = max(-point[1], point[1] - self.world_size[1], 0.0)
+            over_x = max(min_x - point[0], point[0] - max_x, 0.0)
+            over_y = max(min_y - point[1], point[1] - max_y, 0.0)
             return -math.hypot(over_x, over_y)
-        return min(point[0], self.world_size[0] - point[0], point[1], self.world_size[1] - point[1])
+        return min(point[0] - min_x, max_x - point[0], point[1] - min_y, max_y - point[1])
 
     def _score_trajectory(
         self,

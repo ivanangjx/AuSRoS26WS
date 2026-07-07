@@ -23,6 +23,7 @@
 - Isaac runtime commands should be run manually by the presenter.
 - Generated execution logs and figures are demo outputs, not source artifacts.
 - Main robot is Spot unless stated otherwise.
+- Recommended workshop progression: `empty_room`, then `default_room`, then `narrow_passage`.
 
 Default runtime settings:
 - warmup steps: 120
@@ -71,9 +72,36 @@ python -u ausros_planning_locomotion_demo.py \
 
 ## 3. Generate geometric RRT paths
 
-Purpose: generate one easy baseline path, one sparse-failure path, and one turning-heavy zigzag path.
+Purpose: generate one simplest-possible baseline path, one easy furnished-room baseline, one sparse-failure path, and one turning-heavy zigzag path.
 
-### A. Default room baseline
+Obstacle inflation also shrinks the usable room boundary, so the planner keeps clearance from walls as well as internal obstacles.
+
+### A. Empty room baseline
+
+```bash
+cd /home/u7160740/Projects/AusrosWS_isaac51
+python rrt_2d_demo.py \
+  --env envs/empty_room.json \
+  --seed 1 \
+  --step-size 0.5 \
+  --smooth-iters 50 \
+  --save paths/empty_room_rrt.json
+```
+
+Optional execution:
+
+```bash
+cd /home/u7160740/Projects/AusrosWS_isaac51
+python -u ausros_planning_locomotion_demo.py \
+  --robot spot \
+  --mode waypoint \
+  --planner rrt \
+  --follower dense \
+  --env envs/empty_room.json \
+  --path-file paths/empty_room_rrt.json
+```
+
+### B. Default room baseline
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51
@@ -86,7 +114,7 @@ python rrt_2d_demo.py \
   --save paths/default_room_rrt.json
 ```
 
-### B. Narrow passage stress path
+### C. Narrow passage stress path
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51
@@ -99,7 +127,7 @@ python rrt_2d_demo.py \
   --save paths/narrow_passage_sparse_failure.json
 ```
 
-### C. Zigzag corridor comparison path
+### D. Zigzag corridor comparison path
 
 ```bash
 cd /home/u7160740/Projects/AusrosWS_isaac51
@@ -433,7 +461,31 @@ python -u ausros_planning_locomotion_demo.py \
   --mcts-guide-path paths/default_room_rrt.json
 ```
 
-To show a changed obstacle layout without live dynamic obstacle tracking, copy or edit an environment JSON and rerun. Do not claim live dynamic obstacle avoidance unless runtime obstacle updates are wired into the planner.
+### Dynamic-obstacle tuning preset
+
+Purpose: this is a workshop-friendly preset for manually moving the known workshop obstacle boxes during execution while giving the local MCTS planner a better chance to react instead of freezing immediately.
+
+```bash
+cd /home/u7160740/Projects/AusrosWS_isaac51
+python -u ausros_planning_locomotion_demo.py \
+  --robot spot \
+  --mode waypoint \
+  --planner mcts \
+  --mcts-rollout-model kinematic \
+  --env envs/default_room.json \
+  --dynamic-obstacles \
+  --mcts-command-duration 0.10 \
+  --mcts-rollouts 400 \
+  --mcts-horizon 18 \
+  --mcts-dt 0.20 \
+  --mcts-obstacle-inflation 0.35 \
+  --mcts-clearance-weight 6.0 \
+  --mcts-goal-weight 8.0 \
+  --mcts-path-weight 0.0 \
+  --mcts-debug-every 1
+```
+
+This is still known-obstacle local replanning, not full perception-driven dynamic obstacle avoidance. It updates the planner from the current transforms of the existing workshop obstacle prims.
 
 ## 14. Optional MCTS stress on narrow_passage
 

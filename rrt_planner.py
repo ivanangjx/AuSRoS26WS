@@ -92,8 +92,21 @@ class RRTPlanner:
         self.seed = seed
         self._rng = random.Random(seed)
 
+    def _bounds_margin(self) -> float:
+        return max(0.0, self.obstacle_inflation)
+
+    def _valid_bounds(self) -> tuple[float, float, float, float]:
+        margin = self._bounds_margin()
+        return (
+            margin,
+            self.world_size[0] - margin,
+            margin,
+            self.world_size[1] - margin,
+        )
+
     def is_point_in_bounds(self, point: Point2D) -> bool:
-        return 0.0 <= point[0] <= self.world_size[0] and 0.0 <= point[1] <= self.world_size[1]
+        min_x, max_x, min_y, max_y = self._valid_bounds()
+        return min_x <= max_x and min_y <= max_y and min_x <= point[0] <= max_x and min_y <= point[1] <= max_y
 
     def is_point_in_collision(self, point: Point2D) -> bool:
         if not self.is_point_in_bounds(point):
@@ -123,9 +136,12 @@ class RRTPlanner:
     def _sample_free(self, goal: Point2D) -> Point2D:
         if self._rng.random() < self.goal_bias:
             return goal
+        min_x, max_x, min_y, max_y = self._valid_bounds()
+        if min_x > max_x or min_y > max_y:
+            return (self.world_size[0] * 0.5, self.world_size[1] * 0.5)
         return (
-            self._rng.uniform(0.0, self.world_size[0]),
-            self._rng.uniform(0.0, self.world_size[1]),
+            self._rng.uniform(min_x, max_x),
+            self._rng.uniform(min_y, max_y),
         )
 
     def _nearest_index(self, nodes: list[Point2D], sample: Point2D) -> int:

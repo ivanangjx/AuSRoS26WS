@@ -323,6 +323,18 @@ class KinodynamicRrtPlanner:
         self._guide_total_length = sum(self._guide_segment_lengths)
         self._rng = random.Random(seed)
 
+    def _world_bounds_margin(self) -> float:
+        return max(0.0, self.robot_radius + 0.5 * self.obstacle_inflation)
+
+    def _valid_world_bounds(self) -> tuple[float, float, float, float]:
+        margin = self._world_bounds_margin()
+        return (
+            margin,
+            self.world_size[0] - margin,
+            margin,
+            self.world_size[1] - margin,
+        )
+
     @property
     def uses_policy_rollout_hook(self) -> bool:
         return self.policy_rollout_scorer is not None
@@ -357,9 +369,14 @@ class KinodynamicRrtPlanner:
             return KinoState(x=goal_xy[0], y=goal_xy[1], yaw=self._rng.uniform(-math.pi, math.pi))
         if self._guide_total_length > 1e-6 and self.guide_sample_rate > 0.0 and self._rng.random() < self.guide_sample_rate:
             return self._sample_guide_target()
+        min_x, max_x, min_y, max_y = self._valid_world_bounds()
+        if min_x > max_x or min_y > max_y:
+            center_x = self.world_size[0] * 0.5
+            center_y = self.world_size[1] * 0.5
+            return KinoState(x=center_x, y=center_y, yaw=self._rng.uniform(-math.pi, math.pi))
         return KinoState(
-            x=self._rng.uniform(0.0, self.world_size[0]),
-            y=self._rng.uniform(0.0, self.world_size[1]),
+            x=self._rng.uniform(min_x, max_x),
+            y=self._rng.uniform(min_y, max_y),
             yaw=self._rng.uniform(-math.pi, math.pi),
         )
 
@@ -390,9 +407,13 @@ class KinodynamicRrtPlanner:
         normal_y = segment_dx / segment_length
         lateral_offset = self._rng.uniform(-0.35, 0.35)
         yaw = math.atan2(segment_dy, segment_dx) + self._rng.uniform(-0.35 * math.pi, 0.35 * math.pi)
+        min_x, max_x, min_y, max_y = self._valid_world_bounds()
+        if min_x > max_x or min_y > max_y:
+            min_x = max_x = self.world_size[0] * 0.5
+            min_y = max_y = self.world_size[1] * 0.5
         return KinoState(
-            x=clamp(base_x + lateral_offset * normal_x, 0.0, self.world_size[0]),
-            y=clamp(base_y + lateral_offset * normal_y, 0.0, self.world_size[1]),
+            x=clamp(base_x + lateral_offset * normal_x, min_x, max_x),
+            y=clamp(base_y + lateral_offset * normal_y, min_y, max_y),
             yaw=wrap_to_pi(yaw),
         )
 
@@ -427,10 +448,7 @@ class KinodynamicRrtPlanner:
         )
 
     def clearance_to_world(self, state: KinoState) -> float:
-        min_x = self.robot_radius
-        max_x = self.world_size[0] - self.robot_radius
-        min_y = self.robot_radius
-        max_y = self.world_size[1] - self.robot_radius
+        min_x, max_x, min_y, max_y = self._valid_world_bounds()
         if min_x <= state.x <= max_x and min_y <= state.y <= max_y:
             return min(state.x - min_x, max_x - state.x, state.y - min_y, max_y - state.y)
         over_x = max(min_x - state.x, state.x - max_x, 0.0)
@@ -446,6 +464,13 @@ class KinodynamicRrtPlanner:
         if dx <= 0.0 and dy <= 0.0:
             return -min(-dx, -dy)
         return math.hypot(outside_dx, outside_dy)
+
+    def _state_min_clearance(self, state: KinoState) -> float:
+        clearances = [self.clearance_to_world(state)]
+        clearances.extend(
+            self.clearance_to_obstacle((state.x, state.y), obstacle) for obstacle in self.inflated_obstacles
+        )
+        return min(clearances) if clearances else float("inf")
 
     def _rollout_command(self, start_state: KinoState, command: Command) -> tuple[KinoState, ...]:
         trajectory = [start_state]
@@ -653,10 +678,7 @@ class KinodynamicRrtPlanner:
                         cost=0.0,
                         depth=0,
                         score=0.0,
-                        min_clearance=min(
-                            self.clearance_to_world(start),
-                            *[self.clearance_to_obstacle((start.x, start.y), obstacle) for obstacle in self.inflated_obstacles],
-                        ),
+                        min_clearance=self._state_min_clearance(start),
                     )
                 ],
                 best_index=0,
@@ -678,10 +700,7 @@ class KinodynamicRrtPlanner:
                         cost=0.0,
                         depth=0,
                         score=0.0,
-                        min_clearance=min(
-                            self.clearance_to_world(start),
-                            *[self.clearance_to_obstacle((start.x, start.y), obstacle) for obstacle in self.inflated_obstacles],
-                        ),
+                        min_clearance=self._state_min_clearance(start),
                     )
                 ],
                 best_index=0,
@@ -702,10 +721,7 @@ class KinodynamicRrtPlanner:
                         cost=0.0,
                         depth=0,
                         score=0.0,
-                        min_clearance=min(
-                            self.clearance_to_world(start),
-                            *[self.clearance_to_obstacle((start.x, start.y), obstacle) for obstacle in self.inflated_obstacles],
-                        ),
+                        min_clearance=self._state_min_clearance(start),
                     )
                 ],
                 best_index=0,
@@ -722,10 +738,7 @@ class KinodynamicRrtPlanner:
             cost=0.0,
             depth=0,
             score=0.0,
-            min_clearance=min(
-                self.clearance_to_world(start),
-                *[self.clearance_to_obstacle((start.x, start.y), obstacle) for obstacle in self.inflated_obstacles],
-            ),
+            min_clearance=self._state_min_clearance(start),
         )
         nodes: list[KinoRrtNode] = [root_node]
         best_index = 0

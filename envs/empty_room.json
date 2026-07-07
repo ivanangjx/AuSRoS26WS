@@ -1,0 +1,9 @@
+{
+  "name": "empty_room",
+  "world_size": [10.0, 10.0],
+  "start": [1.0, 1.0],
+  "goal": [9.0, 9.0],
+  "goal_radius": 0.5,
+  "obstacle_inflation": 0.25,
+  "obstacles": []
+}

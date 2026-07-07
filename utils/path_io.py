@@ -85,8 +85,8 @@ def _point_list_from_sequence(value: object, *, name: str) -> tuple[Point2D, ...
 
 
 def _obstacle_specs_from_sequence(value: object, *, name: str) -> tuple[ObstacleSpec, ...]:
-    if not isinstance(value, list) or not value:
-        raise ValueError(f"{name} must be a non-empty list")
+    if not isinstance(value, list):
+        raise ValueError(f"{name} must be a list")
 
     obstacles: list[ObstacleSpec] = []
     for obstacle_index, raw_obstacle in enumerate(value):
