@@ -293,24 +293,32 @@ Hidden vs visible PPO rollout paths:
 ## K. MCTS / MDP Model
 
 - `Workshop section title:` MCTS searches short command futures, scores them, executes the first command, then replans.
-- `What to explain:` The current file is called MCTS, but the implementation is actually a random-shooting MPC-style rollout scorer over short command sequences. That is still a good workshop teaching model, but it is not full UCT tree search.
+- `What to explain:` The current file now performs UCB-style tree search over short command futures. Each simulation selects a command prefix with UCB, expands one action, completes the rest of the horizon with a rollout policy, scores that whole sequence, and backs the value up the tree.
 - `Relevant files:` `mcts_command_planner.py`, `ausros_planning_locomotion_demo.py`, `ppo_rollout_planner.py`.
-- `Exact line ranges:` `mcts_command_planner.py:3-9`, `mcts_command_planner.py:27-35`, `mcts_command_planner.py:39-83`, `mcts_command_planner.py:85-118`, `mcts_command_planner.py:133-239`, `mcts_command_planner.py:269-324`, `ausros_planning_locomotion_demo.py:1712-1733`, `ausros_planning_locomotion_demo.py:1764-1783`, `ausros_planning_locomotion_demo.py:1920-1972`, `ausros_planning_locomotion_demo.py:2297-2309`.
+- `Exact line ranges:` `mcts_command_planner.py:3-22`, `mcts_command_planner.py:85-226`, `mcts_command_planner.py:300-390`, `mcts_command_planner.py:400-453`, `ausros_planning_locomotion_demo.py:1712-1733`, `ausros_planning_locomotion_demo.py:1764-1783`, `ausros_planning_locomotion_demo.py:1920-1972`, `ausros_planning_locomotion_demo.py:2297-2309`.
 - `Short excerpt:`
 
 ```python
-best_result = self._score_rollout(...)
-for action in self.actions:
-    repeated_command_sequence = tuple(action for _ in range(self.horizon_steps))
-...
-for _ in range(max(0, self.num_rollouts - len(self.actions) - 1)):
-    commands = self._sample_rollout_commands(previous_command)
+@dataclass
+class _SequenceSearchNode:
+    prefix_commands: tuple[Command, ...]
+    visits: int = 0
+    total_value: float = 0.0
+
+def _ucb_score(parent, child, *, exploration_constant):
+    ...
+
+while current is not None:
+    current.visits += 1
+    current.total_value += normalized_value
+    current = current.parent
 ```
 
-- `What to point out:` There are rollout sequences, scores, and replanning, but `NOT FOUND`: UCT selection, explicit tree nodes with visit counts, expansion, and backup logic.
+- `What to point out:` This is now a real command-sequence MCTS in the workshop sense: explicit tree nodes, visit counts, UCB selection, expansion, rollout completion, and backup all live inside `mcts_command_planner.py`.
 - `Suggested live demo command:` `python rrt_policy_waypoint_poc.py --robot spot --mode waypoint --planner mcts --mcts-rollout-model kinematic --mcts-render-rollouts --mcts-rollouts 120 --mcts-horizon 10 --warmup-steps 200`
 - `Expected participant observation:` Every planning update picks one best first command, holds it briefly, then replans from the current observed robot pose.
-- `Common question or warning:` If someone asks “where is the Monte Carlo tree?” the honest answer is: the current implementation is closer to random-shooting MPC than textbook MCTS.
+- `Common question or warning:` The rollout policy still uses stochastic completion after tree expansion, so there is still randomness inside the simulations. The difference is that command prefixes are now chosen by UCB tree search instead of flat random sequence sampling.
+- `Rollout-budget note:` `--mcts-rollouts` and `--ppo-rollouts` now mean total evaluated command sequences per planning call. When the budget is positive, the first evaluated sequence is the zero-command baseline.
 
 Plain-English MDP summary for the current kinematic planner:
 
@@ -338,8 +346,8 @@ If using PPO rollouts instead of the kinematic model:
 | Velocity limits | `ausros_planning_locomotion_demo.py:253-255`, `ausros_planning_locomotion_demo.py:625-632`, `robot_policy_factory.py:48-75` | Lower first, especially `--max-vx 0.25-0.50` and `--max-yaw-rate 0.25-0.45` | Lower limits usually improve stability and path fidelity | Too high: controller overshoot. Too low: robot times out |
 | H1 lateral velocity | `robot_policy_factory.py:67-74`, `ausros_planning_locomotion_demo.py:1345-1348` | `0.0` only in current branch | Good teaching example of robot-dependent command constraints | Any attempted lateral command is silently zeroed |
 | Kinodynamic rollout horizon per edge | `ausros_planning_locomotion_demo.py:263-269`, `kinodynamic_rrt_planner.py:274-277`, `kinodynamic_rrt_planner.py:450-466` | `--kino-step-duration 0.4-0.8`, `--kino-dt 0.05-0.10` | Longer step duration produces coarser, longer motion primitives | Too coarse: hard to hit narrow turns |
-| Kinematic MCTS rollout horizon | `ausros_planning_locomotion_demo.py:363-365`, `mcts_command_planner.py:95-111` | `--mcts-horizon 6-16`, `--mcts-dt 0.20-0.30` | Longer horizons look farther ahead | Too long: slower planning, over-penalized sequences |
-| PPO rollout horizon | `ausros_planning_locomotion_demo.py:420-426`, `ppo_rollout_planner.py:402-445` | `--ppo-horizon 2-5`, `--ppo-rollouts 4-8` | More faithful but slower scoring | Too large: planning becomes too slow for live teaching |
+| Kinematic MCTS rollout horizon | `ausros_planning_locomotion_demo.py:363-365`, `mcts_command_planner.py:142-226` | `--mcts-horizon 6-16`, `--mcts-dt 0.20-0.30` | Longer horizons look farther ahead | Too long: slower planning, over-penalized sequences |
+| PPO rollout horizon | `ausros_planning_locomotion_demo.py:420-426`, `ppo_rollout_planner.py:397-445` | `--ppo-horizon 2-5`, `--ppo-rollouts 4-8` | More faithful but slower scoring | Too large: planning becomes too slow for live teaching |
 | MCTS reward weights | `ausros_planning_locomotion_demo.py:379-395`, `mcts_command_planner.py:223-239` | Goal `4-8`, clearance `8-16`, path `0-6` | Higher goal weight is more aggressive; higher clearance weight is more cautious | Poor tuning can cause wall-hugging, freezing, or path ignorance |
 | Robot type | `ausros_planning_locomotion_demo.py:193-195`, `robot_policy_factory.py:48-75` | `spot`, `anymal`, `h1` | Same planner can look very different across robots | `go2` is not supported in this branch |
 | Visible vs hidden rollouts | `ausros_planning_locomotion_demo.py:409-431`, `ausros_planning_locomotion_demo.py:1865-1872`, `ausros_planning_locomotion_demo.py:2011-2017` | Kinematic: turn `--mcts-render-rollouts` on/off. PPO: use `--ppo-render-rollouts` sparingly | Visible kinematic rollouts are great for teaching; visible PPO rollouts are more disruptive | Too many rendered rollouts clutter the scene; visible PPO rollouts can be visually confusing |
@@ -500,4 +508,4 @@ Reason: `robot_policy_factory.py:11-16`.
 | Kino RRT-lite | `kinodynamic_rrt_planner.py:450-466`, `kinodynamic_rrt_planner.py:733-803` | Command rollout and tree expansion | “Now an edge is a rolled-out command, not a straight segment.” |
 | Kinematic MCTS | `mcts_command_planner.py:169-324` | Rollout scoring and best-command selection | “Short command futures are scored, first command executed, then replanned.” |
 | PPO rollouts | `ppo_rollout_planner.py:117-162`, `ausros_planning_locomotion_demo.py:2023-2089` | Snapshot, evaluate, restore | “More faithful because the real policy and physics are inside the loop.” |
-| Branch limitations | `robot_policy_factory.py:11-16`, `mcts_command_planner.py:3-9` | Go2 unavailable, MCTS naming caveat | “Two honest caveats: Go2 is absent here, and MCTS is more random-shooting MPC than full tree search.” |
+| Branch limitations | `robot_policy_factory.py:11-16` | Go2 unavailable in Isaac 5.1 branch | “One honest caveat: Go2 is absent in this branch, so the multi-robot story currently means Spot, ANYmal, and H1.” |
